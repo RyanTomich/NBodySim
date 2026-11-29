@@ -7,9 +7,10 @@ timing-summary.csv, its run
 folder, or a parent containing ordinary timing runs. Outputs are fixed-name 600-dpi PNGs
 saved beside this script; each run replaces the previous figure of that type.
 Parallel sweeps also export the plotted data to parallel-sweep.csv.
-Use --compare-states ACTUAL REFERENCE to compare two saved final states.
+Paired timing runs and solver sweeps also report final-state KS distances in CSV files.
+Use --compare-states ACTUAL REFERENCE to select a single pair instead.
 Use --cluster-state INPUT for an overview and zoom of a generated clustered input.
-Requires Python 3.8+ and Matplotlib; no TeX installation needed.
+Requires Python 3.8+. Rendering figures also requires Matplotlib.
 """
 
 import argparse
@@ -28,8 +29,8 @@ import textwrap
 
 OUTPUT = Path(__file__).resolve().parent
 sys.path.insert(0, str(OUTPUT.parent / "bench"))
-from run import (BARNES_HUT_SOLVERS, DISTRIBUTION_COMPONENTS, INTEGRATORS,
-                 distribution_errors, distribution_summary, force_evaluations, read_state)
+from run import (BARNES_HUT_SOLVERS, INTEGRATORS, distribution_errors, force_evaluations,
+                 read_state, write_csv)
 
 # Shared NeurIPS paper style: 5.5-inch text width and serif typography.
 # Titles and experimental captions belong in the paper.
@@ -178,53 +179,79 @@ SWEEP_SOLVERS = (("n2", "Direct", "#E69F00"),
 SWEEP_THETA_SOLVERS = (*BARNES_HUT_SOLVERS, "barnes-hut")
 
 
-def load_distribution_comparison(actual_path, reference_path, labels):
-    actual, reference = read_state(actual_path), read_state(reference_path)
-    distances = distribution_errors(actual, reference)
-    return actual, reference, distances, labels
+@dataclass
+class StatePair:
+    actual: Path
+    reference: Path
+    labels: tuple
+    steps: int = None
+    dt: float = None
+    integrator: str = ""
+    report: str = "distribution-errors"
+    threads: int = None
+    reference_threads: int = None
+    bodies: int = None
 
 
-def draw_distribution_comparison(plt, data, central_fraction=1.0):
-    """Six unweighted ECDF overlays; only the supplied final states are used."""
-    if not 0 < central_fraction <= 1:
-        raise ValueError("CDF central fraction must be in (0, 1]")
-    actual, reference, distances, labels = data
-    fig, axes = plt.subplots(2, 3, figsize=(5.5, 4.2), sharey=True)
-    for ax, (field, component, column), error in zip(axes.flat, DISTRIBUTION_COMPONENTS, distances):
-        lower = min(min(row[column] for row in state) for state in (actual, reference))
-        upper = max(max(row[column] for row in state) for state in (actual, reference))
-        central_bounds = []
-        for state, label, color, style in ((reference, labels[1], "#E69F00", "-"),
-                                          (actual, labels[0], "#0072B2", "--")):
-            values = sorted(row[column] for row in state)
-            tail = int((1 - central_fraction) * len(values) / 2)
-            central_bounds.append((values[tail], values[-tail - 1]))
-            # Show both CDFs over the same domain, including their zero/one tails.
-            ax.step([lower] + values + [upper],
-                    [0] + [(i + 1) / len(values) for i in range(len(values))] + [1],
-                    where="post", label=label, color=color, linestyle=style, linewidth=1)
-        if central_fraction < 1:
-            left, right = min(pair[0] for pair in central_bounds), max(pair[1] for pair in central_bounds)
-            if left < right:
-                ax.set_xlim(left, right)
-        ax.set_xlabel(("Position " if field == "position" else "Acceleration ") + component)
-        ax.text(0.04, 0.92, "D = {:.4g}".format(error["ks_distance"]),
-                transform=ax.transAxes, fontsize=8, va="top")
-        ax.set_ylim(-0.02, 1.05)
-        ax.ticklabel_format(axis="x", style="sci", scilimits=(-3, 3), useOffset=False)
-        ax.locator_params(axis="x", nbins=3)
-        ax.grid(color="0.9", linewidth=0.4)
-        ax.set_axisbelow(True)
-    for ax in axes[:, 0]:
-        ax.set_ylabel("Empirical CDF")
-    zoomed = central_fraction < 1
-    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="lower center",
-               bbox_to_anchor=(0.5, 0.045 if zoomed else 0), ncol=2, frameon=False)
-    if zoomed:
-        fig.text(0.5, 0.015, "Axes: central {:g}%; CDFs and D use all particles".format(100 * central_fraction),
-                 ha="center", fontsize=8)
-    fig.tight_layout(rect=(0, 0.14 if zoomed else 0.09, 1, 1), pad=0.7)
-    return fig
+def timing_state_pair(case, status):
+    reference = case / "reference"
+    if not reference.is_dir():
+        return None
+    metadata = json.loads((reference / "status.json").read_text())
+    if metadata.get("status") != "ok":
+        print(f"Skipping distribution comparison for {case}: reference did not finish successfully", file=sys.stderr)
+        return None
+    if metadata["solver"] != "n2" or any(status.get(k) != metadata.get(k)
+                                         for k in ("steps", "dt", "integrator")):
+        raise ValueError(f"Inconsistent reference workload in {case}")
+    labels = {solver: label for solver, label, _ in SWEEP_SOLVERS}
+    return StatePair(case / "timing/final.txt", reference / "final.txt",
+                     (labels.get(status["solver"], status["solver"]), "Direct"),
+                     status["steps"], status["dt"], status.get("integrator", ""))
+
+
+def sweep_state_pairs(directory, status, rows):
+    suite = status["suite"]
+    parallel = suite == "parallel-sweep"
+    direct = {}
+    for row in rows:
+        if row["solver"] == "n2":
+            count = row["bodies"]
+            direct[count] = min(direct.get(count, row["threads"]), row["threads"])
+    labels = {solver: label for solver, label, _ in SWEEP_SOLVERS}
+    for row in rows:
+        count, solver, threads = row["bodies"], row["solver"], row["threads"]
+        if solver == "n2" or count not in direct:
+            continue
+        baseline = int(row.get("reference_threads") or direct[count])
+        case = f"{solver}-{threads}threads" if parallel else solver
+        reference = f"n2-{baseline}threads" if parallel else "n2"
+        folder = directory / str(count)
+        yield StatePair(folder / case / "final.txt", folder / reference / "final.txt",
+                        (labels[solver], "Direct"), int(row["steps"]), float(row["dt"]),
+                        status["settings"].get("integrator", "leapfrog"), suite + "-distribution-errors",
+                        threads=threads, reference_threads=baseline, bodies=count)
+
+
+def save_distribution_reports(pairs, print_distances=False):
+    reports = {}
+    for pair in pairs:
+        actual = read_state(pair.actual)
+        if pair.bodies is not None and len(actual) != pair.bodies:
+            raise ValueError(f"Saved state body count differs from sweep in {pair.actual}")
+        distances = distribution_errors(actual, read_state(pair.reference))
+        metadata = {"actual": pair.labels[0], "reference": pair.labels[1], "threads": pair.threads,
+                    "reference_threads": pair.reference_threads, "actual_state": str(pair.actual),
+                    "reference_state": str(pair.reference), "bodies": len(actual),
+                    "steps": pair.steps, "dt": pair.dt, "integrator": pair.integrator}
+        reports.setdefault(pair.report, []).extend({**metadata, **d} for d in distances)
+        if print_distances:
+            for row in distances:
+                print("{}: D={:.6g}".format(row["component"], row["ks_distance"]))
+    for report, rows in reports.items():
+        path = OUTPUT / (report + ".csv")
+        write_csv(path, list(rows[0]), rows)
+        print("Saved " + str(path))
 
 
 def load_parallel_sweep(directory):
@@ -270,7 +297,6 @@ def load_solver_sweep(directory, parallel=False):
         if (not expected or len(expected) != len(configured) or not expected <= allowed
                 or {point[0] for point in expected} != set(counts)):
             raise ValueError("Invalid solver-sweep configurations")
-    reference_counts = {count for count, solver, _ in expected if solver == "n2"}
     with (directory / (suite + ".csv")).open(newline="") as source:
         rows = list(csv.DictReader(source))
     seen = set()
@@ -331,18 +357,6 @@ def load_solver_sweep(directory, parallel=False):
             if not math.isclose(float(row[field]), value, rel_tol=1e-12, abs_tol=1e-12):
                 raise ValueError("Solver-sweep summary does not match raw timings")
             row[field] = value
-        for field in ("position", "velocity", "acceleration"):
-            for suffix in ("_relative_l2", "_rms"):
-                if count not in reference_counts:
-                    if row.get(field + suffix) or row.get("reference_threads"):
-                        raise ValueError("Unexpected comparison without a direct reference")
-                    continue
-                text = row[field + suffix]
-                if text == "" and suffix == "_relative_l2":
-                    continue  # Zero reference norm can make relative error undefined.
-                value = float(text)
-                if not math.isfinite(value) or value < 0:
-                    raise ValueError("Invalid trajectory error")
         row.update(bodies=count, threads=threads)
     if seen != expected:
         raise ValueError("Missing solver-sweep configurations")
@@ -478,6 +492,7 @@ class Timing:
     instance: str
     samples: list  # Whole-run averages in seconds per step.
     input_path: Path
+    status: dict
 
 
 def run_details(run):
@@ -535,7 +550,7 @@ def load_results(results_dir, selected_runs=None):
             if status.get("theta") is not None:
                 settings += " theta={:g}".format(status["theta"])
             label += " [" + settings + "]"
-        timing = Timing(run, label, instance, samples, directory.parent / "input.txt")
+        timing = Timing(run, label, instance, samples, directory.parent / "input.txt", status)
         groups.setdefault(instance, []).append(timing)
 
     if not groups:
@@ -694,9 +709,10 @@ def draw_timing(plt, data, speedup=False):
     return fig
 
 
-def prepare_figures(paths, baseline=None):
+def prepare_figures(paths, baseline=None, state_pairs=None):
     """Validate all data and output names before writing any figures.
 
+    When supplied, state_pairs collects the comparisons for the CSV reports.
     Each supported dataset has one dispatch branch here. New plot types add
     a loader and a draw function in this file and reuse STYLE/save_figure.
     """
@@ -716,16 +732,23 @@ def prepare_figures(paths, baseline=None):
                           if (directory / name).is_file()]
             if len(candidates) > 1:
                 raise ValueError("Ambiguous dataset {}; pass a specific summary CSV".format(directory))
-            kind = candidates[0] if candidates else "timing-parent"
+            if candidates:
+                kind = candidates[0]
+            elif any(directory.glob("*/timing/status.json")):
+                kind = "timing-summary.csv"
+            else:
+                kind = "timing-parent"
         if kind == "phase-summary.csv":
             jobs.append(("phase-shares", draw_phase_shares,
                          read_shares(directory / kind)))
-        elif kind == "solver-sweep.csv":
-            jobs.append(("solver-sweep", draw_solver_sweep, load_solver_sweep(directory)))
-        elif kind == "parallel-sweep.csv":
-            data = load_parallel_sweep(directory)
-            jobs.append(("parallel-sweep", draw_parallel_sweep, data))
-            jobs.append(("parallel-sweep-normalized", draw_parallel_sweep_normalized, data))
+        elif kind in ("solver-sweep.csv", "parallel-sweep.csv"):
+            parallel = kind == "parallel-sweep.csv"
+            data = load_solver_sweep(directory, parallel)
+            jobs.append((Path(kind).stem, draw_parallel_sweep if parallel else draw_solver_sweep, data))
+            if parallel:
+                jobs.append(("parallel-sweep-normalized", draw_parallel_sweep_normalized, data))
+            if state_pairs is not None:
+                state_pairs.extend(sweep_state_pairs(directory, *data))
         elif kind == "comparison.csv":
             jobs.append(("performance", draw_comparison, load_comparison(directory)))
         elif kind in ("timing-summary.csv", "timing-parent"):
@@ -734,8 +757,14 @@ def prepare_figures(paths, baseline=None):
             for instance, runs in groups.items():
                 reference = choose_baseline(runs, baseline)
                 ratios = speedup_samples(runs, reference)
-                jobs.append(("runtime", draw_timing, (runs, [run.samples for run in runs], reference)))
-                jobs.append(("speedup", draw_speedup, (runs, ratios, reference)))
+                suffix = "-" + instance if len(groups) > 1 else ""
+                jobs.append(("runtime" + suffix, draw_timing, (runs, [run.samples for run in runs], reference)))
+                jobs.append(("speedup" + suffix, draw_speedup, (runs, ratios, reference)))
+                if state_pairs is not None:
+                    for run in runs:
+                        pair = timing_state_pair(run.input_path.parent, run.status)
+                        if pair:
+                            state_pairs.append(pair)
         else:
             raise ValueError("Unsupported data file: {}".format(path))
     for name, _, _ in jobs:
@@ -818,30 +847,24 @@ def main(argv=None):
     parser.add_argument("--cluster-state", type=Path,
                         help="plot initial positions from gen-scenario/gen_uniform_scenario.py --distribution clusters")
     parser.add_argument("--compare-states", nargs=2, type=Path, metavar=("ACTUAL", "REFERENCE"),
-                        help="plot six position/acceleration ECDFs from two final-state files")
+                        help="report six position/acceleration KS distances from two final-state files")
     parser.add_argument("--state-labels", nargs=2, default=("Simulation", "Reference"),
-                        metavar=("ACTUAL", "REFERENCE"), help="legend labels for --compare-states")
-    parser.add_argument("--cdf-central-fraction", type=float, default=1.0,
-                        help="display-only central fraction for ECDF x limits, e.g. 0.98 (default: all)")
+                        metavar=("ACTUAL", "REFERENCE"), help="report labels for --compare-states")
+    # Accept the former display option in existing commands. KS uses the full states.
+    parser.add_argument("--cdf-central-fraction", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if not 0 < args.cdf_central_fraction <= 1:
-        parser.error("CDF central fraction must be in (0, 1]")
-    if args.cdf_central_fraction != 1 and not args.compare_states:
-        parser.error("--cdf-central-fraction requires --compare-states")
     if not args.data and not args.compare_states and not args.cluster_state:
         parser.error("supply benchmark data, --cluster-state INPUT, or --compare-states ACTUAL REFERENCE")
     try:
-        jobs = prepare_figures(args.data, args.baseline)
+        pairs = []
+        jobs = prepare_figures(args.data, args.baseline, state_pairs=None if args.compare_states else pairs)
         if args.cluster_state:
             jobs.append(("cluster-setup", draw_cluster_state, read_state(args.cluster_state)))
         if args.compare_states:
-            comparison = load_distribution_comparison(*args.compare_states, args.state_labels)
-            name = "distribution-comparison" + ("-zoom" if args.cdf_central_fraction < 1 else "")
-            jobs.append((name, draw_distribution_comparison, comparison))
-            for row in comparison[2]:
-                print("{}: D={:.6g}".format(row["component"], row["ks_distance"]))
-            for field, value in distribution_summary(comparison[2]).items():
-                print("{}={:.6g}".format(field, value))
+            pairs.append(StatePair(*args.compare_states, args.state_labels))
+        save_distribution_reports(pairs, print_distances=bool(args.compare_states))
+        if not jobs:
+            return 0
         # Keep imports lazy: data validation and repository tests need only the
         # standard library; drawing alone requires Matplotlib.
         with TemporaryDirectory(prefix="nbody-figures-") as cache:
@@ -852,10 +875,7 @@ def main(argv=None):
             import matplotlib.pyplot as plt
             with plt.rc_context(STYLE):
                 for name, draw, data in jobs:
-                    if draw == draw_distribution_comparison:
-                        fig = draw(plt, data, central_fraction=args.cdf_central_fraction)
-                    else:
-                        fig = draw(plt, data)
+                    fig = draw(plt, data)
                     try:
                         save_figure(fig, name)
                         if name == "parallel-sweep":

@@ -35,6 +35,27 @@ Open the directory printed after `Results:` to find the files from the two-body 
 | Timing | The terminal reports the mean ± sample standard deviation in milliseconds per step. `timing-summary.csv` records both in seconds per step. |
 | Final state | `0001-two_body/timing/final.txt` contains the state after step 100. The first line is the body count. Each remaining row lists mass, position, velocity, and acceleration in the order `w x y z vx vy vz ax ay az`. |
 
+### Report final-state distribution errors
+
+Pass a completed timing run with `--compare-n2` data, or a solver sweep with a direct
+reference, to `python3 figures/plot.py RUN_DIRECTORY`. Alongside the timing plots,
+the script writes a CSV with one Kolmogorov–Smirnov distance `D` for each final
+position and acceleration component (`x`, `y`, `z`, `ax`, `ay`, `az`).
+Each distance is the largest gap between the two empirical cumulative fractions,
+using all particles with equal weight.
+
+`figures/distribution-errors.csv` gives one `ks_distance` per component and
+identifies the source states. For solver sweeps, the CSV is named
+`solver-sweep-distribution-errors.csv` or `parallel-sweep-distribution-errors.csv`
+and includes each approximate solver configuration with a direct reference.
+To print the six distances and write the CSV for a single pair, run the following
+command with Python's standard library.
+
+```sh
+python3 figures/plot.py --compare-states ACTUAL_FINAL.txt DIRECT_FINAL.txt \
+    --state-labels "Barnes–Hut" "Direct"
+```
+
 ## Run the Engaging scaling benchmark
 
 From the repository root on the shared filesystem, generate a 1,000-body scenario
