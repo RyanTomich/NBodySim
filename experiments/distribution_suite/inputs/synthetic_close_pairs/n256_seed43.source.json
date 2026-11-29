@@ -1,0 +1,47 @@
+{
+  "source": "experiments/initial_setups/generate.py",
+  "setup": "close_pairs",
+  "bodies": 256,
+  "seed": 43,
+  "total_mass": 1,
+  "initial_rms_radius": 1,
+  "velocity": "zero/cold start",
+  "physics": "unsoftened G=1",
+  "source_result": "results/initial-setups/20261112T210148160514Z",
+  "reference_settings": {
+    "setups": [
+      "uniform",
+      "clusters",
+      "core_halo",
+      "disk",
+      "filament",
+      "close_pairs",
+      "unequal_masses"
+    ],
+    "bodies": [
+      256,
+      2048
+    ],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "thetas": [
+      0.3,
+      0.5,
+      0.8
+    ],
+    "orders": [
+      2,
+      4
+    ],
+    "samples": 30,
+    "warmups": 3,
+    "steps": 10,
+    "dt": 1e-05,
+    "error_budget": 0.001,
+    "p95_budget": 0.01,
+    "results_dir": "/Users/rushil/Documents/MIT/Fall26/65060/NBodySim/results/initial-setups"
+  }
+}

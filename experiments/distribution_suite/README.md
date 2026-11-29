@@ -20,8 +20,8 @@ Files are named `n10000.txt` or `n10000_seed42.txt`. Their format is the reposit
 body count followed by `mass x y z vx vy vz ax ay az`. Each has a sibling
 `.source.json` describing its origin. They are physical copies, so the runner
 does not depend on the old results folders once preparation is complete.
-Generated `inputs/` files are ignored by Git; copy the whole folder when moving
-the inputs to another machine.
+The `inputs/` state files and their `.source.json` metadata are included in
+version control so the suite can be shared through GitHub.
 
 To recollect them from the saved experiments, from NBodySim:
 
