@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import shutil
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def validate(path, expected):
@@ -43,7 +43,7 @@ def source_location(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=Path(__file__).with_name('inputs'))
+    parser.add_argument('--output', type=Path, default=Path(__file__).with_name('inputs') / 'catalog')
     parser.add_argument('--repository-study', type=Path, default=ROOT / 'results/repository-distributions/20261123T194941133900Z')
     parser.add_argument('--synthetic-studies', type=Path, nargs='+', default=[ROOT / 'results/initial-setups/20261112T210148160514Z', ROOT / 'results/initial-setups/20261114T000327343262Z'])
     parser.add_argument('--spiral-study', type=Path, default=ROOT / 'results/galaxy-barnes-hut/20261123T203250768870Z')

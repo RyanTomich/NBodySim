@@ -3,17 +3,21 @@
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 import math
 from pathlib import Path
+import shutil
 import statistics
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import generate_instance as generator
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gen-scenario"))
+import gen_uniform_scenario as generator
+import prepare
 
 
 class GeneratorTests(unittest.TestCase):
@@ -24,10 +28,10 @@ class GeneratorTests(unittest.TestCase):
         self.output = self.root / "input.txt"
 
     def run_generator(self, *arguments):
-        argv = ["generate_instance.py", "--n", "1003", "--w-min", "1", "--w-max", "100",
+        argv = ["gen_uniform_scenario.py", "--n", "1003", "--w-min", "1", "--w-max", "100",
                 "--v-max", "0", "--a-max", "0", "--seed", "42", *arguments]
         with patch.object(sys, "argv", argv), \
-                patch.object(generator, "__file__", str(self.root / "generate_instance.py")), \
+                patch.object(generator, "__file__", str(self.root / "gen_uniform_scenario.py")), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             generator.main()
 
@@ -76,11 +80,11 @@ class GeneratorTests(unittest.TestCase):
 
     def test_default_filenames_keep_distributions_separate(self):
         self.run_generator("--L", "10")
-        uniform = self.root / "bench/data/instance-n1003-seed42.txt"
+        uniform = self.root / "inputs/generated/instance-n1003-seed42.txt"
         before = uniform.read_bytes()
         self.run_generator("--distribution", "clusters")
         self.assertEqual(uniform.read_bytes(), before)
-        self.assertTrue((self.root / "bench/data/instance-clusters-n1003-seed42.txt").is_file())
+        self.assertTrue((self.root / "inputs/generated/instance-clusters-n1003-seed42.txt").is_file())
 
     def test_invalid_arguments_and_empty_cluster_input(self):
         for arguments in ((), ("--L", "0"), ("--L", "nan"),
@@ -96,6 +100,59 @@ class GeneratorTests(unittest.TestCase):
             self.output.write_text("2\n" + body * 2)
             with self.assertRaises(ValueError):
                 generator.verify_instance(args)
+
+
+class CatalogTests(unittest.TestCase):
+    def test_prepare_saved_studies_from_another_working_directory(self):
+        def write(path, contents):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            suite = root / "gen-scenario"
+            suite.mkdir(parents=True)
+            shutil.copyfile(prepare.__file__, suite / "prepare.py")
+            state = "1\n1.0 2 3 4 0 0 0 0 0 0\n"
+            results = root / "results"
+            repository = results / "repository-distributions/20261123T194941133900Z"
+            write(repository / "status.json", '{"status":"ok"}')
+            write(repository / "repository-selected.csv", "distribution,bodies\npbbs_cube,1\n")
+            write(repository / "pbbs_cube-n1/input.txt", state)
+            write(repository / "pbbs_cube-n1/source.json", '{"model":"PBBS"}')
+            for seed, stamp in [(42, "20261112T210148160514Z"), (43, "20261114T000327343262Z")]:
+                study = results / "initial-setups" / stamp
+                settings = {"setups": ["disk"], "bodies": [1], "seeds": [seed]}
+                write(study / "status.json", json.dumps({"status": "ok", "settings": settings}))
+                write(study / f"disk-n1-seed{seed}/input.txt", state)
+            spiral = results / "galaxy-barnes-hut/20261123T203250768870Z"
+            model = dict(model="spiral", provenance="movie", masses=[1], scales=[1], model_reference="test")
+            write(spiral / "status.json", json.dumps(dict(model, status="ok", settings={"bodies": 1})))
+            write(spiral / "galaxy_movie/input.txt", state)
+
+            command = [sys.executable, str(suite / "prepare.py")]
+            subprocess.run(command, cwd=temporary, check=True, capture_output=True)
+            catalog = suite / "inputs/catalog"
+            states = list(catalog.glob("*/*.txt"))
+            self.assertEqual(len(states), 4)
+            self.assertTrue(all(path.read_bytes() == state.encode() for path in states))
+            self.assertEqual(json.loads((catalog / "pbbs_cube/n1.source.json").read_text()), {"model": "PBBS"})
+            synthetic = json.loads((catalog / "synthetic_disk/n1_seed43.source.json").read_text())
+            self.assertEqual(synthetic["seed"], 43)
+            self.assertEqual(synthetic["source_result"], str(study.relative_to(root)))
+            metadata = json.loads((catalog / "spiral_merger/n1.source.json").read_text())
+            self.assertEqual({key: metadata[key] for key in model}, model)
+            self.assertIn("epsilon=0.06", metadata["original_movie_physics"])
+
+            modified = catalog / "pbbs_cube/n1.txt"
+            modified.write_text("local changes")
+            retry = subprocess.run(command, cwd=temporary, capture_output=True, text=True)
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn("Existing input differs", retry.stderr)
+            self.assertEqual(modified.read_text(), "local changes")
+            alternate = root / "alternate"
+            subprocess.run([*command, "--output", str(alternate)], cwd=temporary, check=True, capture_output=True)
+            self.assertEqual((alternate / "pbbs_cube/n1.txt").read_bytes(), state.encode())
 
 
 if __name__ == "__main__":

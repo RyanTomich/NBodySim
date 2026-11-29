@@ -38,6 +38,29 @@ class ReboundCheckoutTests(unittest.TestCase):
                 compare_rebound.prepare_rebound(Path("."))
             run.assert_not_called()
 
+    def test_smoke_uses_supplied_scenario_and_records_its_bounds(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "offset.txt"
+            source.write_text("2\n1 40 0 0 0 0 0 0 0 0\n1 50 0 0 0 0 0 0 0 0\n")
+            source.with_suffix(".source.json").write_text('{"model":"offset pair"}\n')
+            directory = root / "run"
+            directory.mkdir()
+            with patch.object(sys, "argv", ["compare_rebound.py", "--smoke", "--input", str(source)]), \
+                 patch.object(compare_rebound, "create_experiment_directory", return_value=directory), \
+                 patch.object(compare_rebound, "prepare_rebound", return_value="test"), \
+                 patch.object(compare_rebound, "build"), patch.object(compare_rebound, "validate_adapter"), \
+                 patch.object(compare_rebound, "compare", return_value=1.0) as compare, patch("builtins.print"):
+                self.assertEqual(compare_rebound.main(), 0)
+            status = json.loads((directory / "status.json").read_text())
+            self.assertEqual(status["bodies"], 2)
+            self.assertEqual(status["input"], str(source))
+            self.assertGreater(status["rebound_root_size"] / 2, 50)
+            compare.assert_called_once_with(directory, compare_rebound.read_state(source), 2, 2,
+                                            status["rebound_root_size"])
+            for suffix in (".txt", ".source.json"):
+                self.assertEqual((directory / ("input" + suffix)).read_bytes(), source.with_suffix(suffix).read_bytes())
+
 
 class ComparisonTests(unittest.TestCase):
     def setUp(self):

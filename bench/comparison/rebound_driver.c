@@ -50,11 +50,12 @@ static bool write_final(const char *path, struct reb_simulation *sim, Simulation
 
 int main(int argc, char **argv)
 {
-    double dt;
+    double dt, root_size = 32;
     size_t steps;
-    if (argc != 5 || !parse_double(argv[2], &dt) || dt <= 0
-        || !parse_size(argv[3], &steps) || steps == 0) {
-        fprintf(stderr, "Usage: %s INPUT DT STEPS FINAL_FILE\n", argv[0]);
+    if ((argc != 5 && argc != 6) || !parse_double(argv[2], &dt) || dt <= 0
+        || !parse_size(argv[3], &steps) || steps == 0
+        || (argc == 6 && (!parse_double(argv[5], &root_size) || root_size <= 0))) {
+        fprintf(stderr, "Usage: %s INPUT DT STEPS FINAL_FILE [ROOT_SIZE]\n", argv[0]);
         return EXIT_FAILURE;
     }
     FILE *input = fopen(argv[1], "r");
@@ -82,7 +83,7 @@ int main(int argc, char **argv)
     sim->opening_angle2 = 0.25;
     sim->boundary = REB_BOUNDARY_NONE;
     sim->collision = REB_COLLISION_NONE;
-    sim->root_size = 32; /* One isolated cube enclosing the uniform [-10,10] input. */
+    sim->root_size = root_size;
     SimulationView initial = simulation_view(state);
     add_particles(sim, initial);
 

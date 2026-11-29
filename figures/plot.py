@@ -816,7 +816,7 @@ def main(argv=None):
     parser.add_argument("data", nargs="*", type=Path, help="summary CSVs, run folders, or timing-run parent folders")
     parser.add_argument("--baseline", help="baseline run name/label for ordinary timing and speedup figures")
     parser.add_argument("--cluster-state", type=Path,
-                        help="plot initial positions from generate_instance.py --distribution clusters")
+                        help="plot initial positions from gen-scenario/gen_uniform_scenario.py --distribution clusters")
     parser.add_argument("--compare-states", nargs=2, type=Path, metavar=("ACTUAL", "REFERENCE"),
                         help="plot six position/acceleration ECDFs from two final-state files")
     parser.add_argument("--state-labels", nargs=2, default=("Simulation", "Reference"),

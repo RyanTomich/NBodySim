@@ -5,11 +5,12 @@ import argparse
 import csv
 import json
 import math
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-from run import (ROOT, create_experiment_directory, driver_metadata, read_state,
+from run import (ROOT, archive_input, create_experiment_directory, driver_metadata, read_state,
                  run_logged, timing_summary, trajectory_errors, validate_bodies,
                  write_csv, write_json)
 
@@ -18,8 +19,6 @@ GROUPED = "grouped-barnes-hut"
 REBOUND = "rebound"
 THREADS = 4
 DT, THETA = 0.0001, 0.5
-GENERATOR = {"distribution": "uniform", "seed": 42, "L": 10, "w-min": 1,
-             "w-max": 100, "v-max": 3, "a-max": 0}
 
 
 def prepare_rebound(directory):
@@ -44,14 +43,14 @@ def build(directory):
         shutil.copy2(ROOT / "build" / name, directory / name)
 
 
-def sample(directory, name, instance, dt, steps, folder):
+def sample(directory, name, instance, dt, steps, folder, root_size=32):
     folder.mkdir()
     final = folder / "final.txt"
     if name == GROUPED:
         command = [directory / "bench_grouped_compare", instance, dt, steps, 1, 0,
                    "timing", final, GROUPED, "theta", THETA]
     else:
-        command = [directory / "bench_rebound", instance, dt, steps, final]
+        command = [directory / "bench_rebound", instance, dt, steps, final, root_size]
     env = {"OMP_NUM_THREADS": str(THREADS), "OMP_DYNAMIC": "FALSE",
            "OMP_THREAD_LIMIT": str(THREADS), "NBODY_INTEGRATOR": "leapfrog"}
     if run_logged(command, folder, stdout="sample.csv", env=env):
@@ -101,23 +100,15 @@ def validate_adapter(directory):
         raise ValueError("REBOUND failed the independent two-body drift–kick–drift check")
 
 
-def compare(directory, bodies, steps, pairs):
+def compare(directory, initial, steps, pairs, root_size):
     instance = directory / "input.txt"
-    command = [sys.executable, ROOT / "generate_instance.py", "--n", bodies, "--output", instance]
-    for key, value in GENERATOR.items():
-        command.extend(["--" + key, value])
-    if run_logged(command, directory, stdout="generation.log", stderr=None):
-        raise RuntimeError("Input generation failed. See generation.log")
-    initial = read_state(instance)
-    if len(initial) != bodies:
-        raise ValueError("Generated input has the wrong number of bodies")
     samples, differences = [], []
     for pair in range(1, pairs + 1):
         states = {}
         order = (GROUPED, REBOUND) if pair % 2 else (REBOUND, GROUPED)
         for name in order:
             folder = directory / f"pair-{pair}-{name}"
-            seconds, calls, states[name] = sample(directory, name, instance, DT, steps, folder)
+            seconds, calls, states[name] = sample(directory, name, instance, DT, steps, folder, root_size)
             validate_bodies(states[name], initial)
             samples.append({"pair": pair, "solver": name, "seconds": seconds,
                             "steps": steps, "threads": THREADS, "force_evaluations": calls})
@@ -150,26 +141,38 @@ def compare(directory, bodies, steps, pairs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True, help="saved scenario file")
     parser.add_argument("--smoke", action="store_true",
-                        help="run two pairs of two-step trajectories on 64 bodies")
+                        help="run two pairs of two-step trajectories on the supplied input")
     args = parser.parse_args()
-    bodies, steps, pairs = (64, 2, 2) if args.smoke else (10000, 20, 3)
+    steps, pairs = (2, 2) if args.smoke else (20, 3)
     directory = create_experiment_directory(ROOT / "results/rebound")
     print(directory, flush=True)
-    status = {"status": "running", "bodies": bodies, "steps": steps, "dt": DT,
+    status = {"status": "running", "input": str(args.input.absolute()), "steps": steps, "dt": DT,
               "samples_per_solver": pairs, "threads": THREADS, "warmups": 0,
-              "generator": GENERATOR, "theta": THETA, "opening_angle2": 0.25,
-              "G": 1, "softening": 0, "rebound_root_size": 32, "collisions": False,
+              "theta": THETA, "opening_angle2": 0.25,
+              "G": 1, "softening": 0, "collisions": False,
               "integrators": {GROUPED: "kick-drift-kick", REBOUND: "drift-kick-drift"}}
     write_json(directory / "status.json", status)
     try:
+        instance = directory / "input.txt"
+        archive_input(args.input, instance)
+        initial = read_state(instance)
+        if not initial:
+            raise ValueError("REBOUND comparisons require a nonempty scenario")
+        # Keep the original 32-unit box for the standard [-10,10] inputs.
+        extent = max(abs(x) for body in initial for x in body[1:4])
+        root_size = max(32.0, 3 * extent)
+        if not math.isfinite(root_size):
+            raise ValueError("Input bounds exceed the representable REBOUND box size")
+        status.update(bodies=len(initial), rebound_root_size=root_size)
         status["local_revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         status["local_dirty"] = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT))
         status["rebound_revision"] = prepare_rebound(directory)
         build(directory)
         validate_adapter(directory)
         status["two_body_validation"] = "ok"
-        status["rebound_over_grouped_mean_time"] = compare(directory, bodies, steps, pairs)
+        status["rebound_over_grouped_mean_time"] = compare(directory, initial, steps, pairs, root_size)
         status["status"] = "ok"
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         status.update(status="failed", error=str(error))

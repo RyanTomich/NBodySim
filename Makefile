@@ -103,7 +103,7 @@ test: all build/tests build/bench_steps
 	./build/tests
 	sh tests/test_cli.sh
 	sh tests/test_bench.sh
-	python3 tests/test_generate_instance.py
+	python3 tests/test_gen_scenario.py
 	python3 tests/test_comparison.py
 	python3 tests/test_figures.py
 	python3 tests/test_distribution.py

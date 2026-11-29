@@ -56,10 +56,11 @@ def submit(argv):
     directory = runner.create_experiment_directory(args.results_dir)
     print("Results:", directory, flush=True)
     status = sweep.sweep_status(args)
-    points = status["settings"]["configurations"]
-    tasks = assign_tasks(points)
     runner.write_json(directory / "status.json", status)
     try:
+        sweep.prepare_sweep(directory, args, status)
+        points = status["settings"]["configurations"]
+        tasks = assign_tasks(points)
         partition = os.environ["SLURM_JOB_PARTITION"]
         selection = worker_nodes(partition)
         shared = os.environ.get("NBODY_SHARED_NODES", "0")
@@ -76,9 +77,6 @@ def submit(argv):
                             "print-config", "sweep-binary"],
                            env={**os.environ, "SWEEP_BINARY": str(directory / "bench")},
                            cwd=runner.ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
-        for count in args.bodies:
-            sweep.generate_input(directory, count, args)
-
         common = ["--partition=" + partition, "--chdir=" + str(runner.ROOT)]
         workers = submit_job([*common, *selection, "--array=0-{}%4".format(tasks - 1),
                               "--cpus-per-task=" + str(max(p["threads"] for p in points)),

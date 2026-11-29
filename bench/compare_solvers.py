@@ -179,37 +179,32 @@ def collect(binary, instance, case, solver, args, threads=1):
 
 def sweep_status(args):
     suite = "parallel-sweep" if args.parallel else "solver-sweep"
-    max_speed = 0 if args.distribution == "clusters" else 3
-    integrator = getattr(args, "integrator", "leapfrog")
-    cases = {count: configurations(count, args.parallel, args.solvers, args.threads, args.engaging)
-             for count in args.bodies}
-    settings = {"bodies": args.bodies, "steps": args.steps, "dt": args.dt,
-                "integrator": integrator,
-                "theta": args.theta, "order": runner.FMM_ORDER,
-                "configurations": [{"bodies": count, "solver": solver, "threads": threads}
-                                   for count in args.bodies
-                                   for solver, threads in cases[count]],
-                "threads": (args.threads or [1, 4, 8]) if args.parallel else 1,
-                "samples": args.samples, "warmups": args.warmups, "seed": args.seed,
-                "generator": {"distribution": args.distribution,
-                              "L": 10 if args.distribution == "uniform" else None,
-                              "w_min": 1, "w_max": 100, "v_max": max_speed, "a_max": 0}}
-    return {"status": "running", "suite": suite, "settings": settings,
+    return {"status": "running", "suite": suite, "input": str(args.input),
             "started": runner.now(), "error_bars": "whole_run_sample_sd"}
 
 
-def generate_input(directory, count, args):
+def prepare_sweep(directory, args, status):
+    # The body count used in result paths comes from the archived bytes.
+    incoming = directory / "scenario"
+    incoming.mkdir()
+    runner.archive_input(args.input, incoming / "input.txt")
+    count = len(runner.read_state(incoming / "input.txt"))
+    if not count:
+        raise ValueError("Solver sweeps require a nonempty scenario")
+    cases = configurations(count, args.parallel, args.solvers, args.threads, args.engaging)
+    if not cases:
+        raise ValueError("No eligible solver/thread configurations at {} bodies".format(count))
     folder = directory / str(count)
-    folder.mkdir()
-    instance = folder / "input.txt"
-    command = [sys.executable, runner.ROOT / "generate_instance.py", "--n", str(count),
-               "--distribution", args.distribution, "--L", "10",
-               "--w-min", "1", "--w-max", "100", "--v-max", str(0 if args.distribution == "clusters" else 3),
-               "--a-max", "0", "--seed", str(args.seed), "--output", instance]
-    if runner.run_logged(command, folder, stdout="generation.stdout.log",
-                         stderr="generation.stderr.log"):
-        raise RuntimeError("Input generation failed; see " + str(folder))
-    return instance
+    incoming.rename(folder)
+    status["settings"] = {
+        "bodies": [count], "steps": args.steps, "dt": args.dt, "integrator": args.integrator,
+        "theta": args.theta, "order": runner.FMM_ORDER, "samples": args.samples, "warmups": args.warmups,
+        "threads": (args.threads or [1, 4, 8]) if args.parallel else 1,
+        "configurations": [{"bodies": count, "solver": solver, "threads": threads}
+                           for solver, threads in cases],
+    }
+    runner.write_json(directory / "status.json", status)
+    return folder / "input.txt"
 
 
 def result_row(args, count, solver, threads, case, summary, final, reference, reference_threads):
@@ -240,29 +235,29 @@ def experiment(args):
     runner.write_json(directory / "status.json", status)
     rows = []
     try:
+        instance = prepare_sweep(directory, args, status)
+        points = status["settings"]["configurations"]
         if args.check_placement:
-            check_placement(max(case["threads"] for case in status["settings"]["configurations"]))
+            check_placement(max(point["threads"] for point in points))
         binary = build(directory, args.parallel)
-        for count in args.bodies:
-            instance = generate_input(directory, count, args)
-            folder = instance.parent
-            reference = None
-            reference_threads = None
-            for solver, threads in configurations(count, args.parallel, args.solvers, args.threads, args.engaging):
-                print("N={} {}: {} runs × {} steps, {} threads".format(
-                    count, solver, args.samples, args.steps, threads), flush=True)
-                case = folder / ("{}-{}threads".format(solver, threads) if args.parallel else solver)
-                summary, final = collect(binary, instance, case, solver, args, threads)
-                if solver == "n2" and reference is None:
-                    reference = final
-                    reference_threads = threads
-                row = result_row(args, count, solver, threads, case, summary, final,
-                                 reference, reference_threads)
-                rows.append(row)
-                fields = dict.fromkeys(key for result in rows for key in result)
-                runner.write_csv(directory / (suite + ".csv"), list(fields), rows)
-                print("  {:.6g} ms/step; run SD {:.3g} ms".format(
-                    row["mean_ms_per_step"], row["stddev_ms_per_step"]), flush=True)
+        reference = None
+        reference_threads = None
+        for point in points:
+            count, solver, threads = point["bodies"], point["solver"], point["threads"]
+            print("N={} {}: {} runs × {} steps, {} threads".format(
+                count, solver, args.samples, args.steps, threads), flush=True)
+            case = instance.parent / ("{}-{}threads".format(solver, threads) if args.parallel else solver)
+            summary, final = collect(binary, instance, case, solver, args, threads)
+            if solver == "n2" and reference is None:
+                reference = final
+                reference_threads = threads
+            row = result_row(args, count, solver, threads, case, summary, final,
+                             reference, reference_threads)
+            rows.append(row)
+            fields = dict.fromkeys(key for result in rows for key in result)
+            runner.write_csv(directory / (suite + ".csv"), list(fields), rows)
+            print("  {:.6g} ms/step; run SD {:.3g} ms".format(
+                row["mean_ms_per_step"], row["stddev_ms_per_step"]), flush=True)
         status["status"] = "ok"
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
         status.update(status="failed", error=str(error) or "Interrupted by user")
@@ -283,21 +278,18 @@ def parse_args(argv=None):
     parser.add_argument("--solvers", nargs="+", choices=PARALLEL_SOLVERS)
     parser.add_argument("--warmups", type=int, help="discarded trajectories per case")
     parser.add_argument("--integrator", choices=runner.INTEGRATORS, default="leapfrog")
-    parser.add_argument("--bodies", nargs="+", type=int, help="body counts (parallel default extends through 100000)")
+    parser.add_argument("--input", type=Path, required=True, help="saved scenario file")
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--samples", type=int, default=3, help="full runs per configuration (at least two)")
     parser.add_argument("--dt", type=float, default=0.0001)
     parser.add_argument("--theta", type=float, default=0.5)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--distribution", choices=("uniform", "clusters"), default="uniform",
-                        help="initial positions; clusters start from rest")
     parser.add_argument("--results-dir", type=Path)
     args = parser.parse_args(argv)
+    args.input = args.input.absolute()
     if args.engaging:
         args.parallel = True
         args.threads = args.threads or [1, 4, 8, 16]
         args.solvers = args.solvers or ["n2", "grouped-barnes-hut", "fmm"]
-        args.bodies = args.bodies or [1000, 5000, 10000, 50000, 100000]
     if args.warmups is None:
         args.warmups = int(args.engaging)
     if args.warmups < 0:
@@ -309,22 +301,14 @@ def parse_args(argv=None):
     if args.solvers and (len(set(args.solvers)) != len(args.solvers)
                          or (not args.parallel and "parallel-barnes-hut" in args.solvers)):
         parser.error("duplicate or incompatible solver selection")
-    if args.bodies is None:
-        args.bodies = [1000, 5000, 10000, 20000, 50000] + ([100000] if args.parallel else [])
     if args.results_dir is None:
         args.results_dir = runner.ROOT / "results" / ("parallel-sweep" if args.parallel else "solver-sweep")
-    if any(count <= 0 for count in args.bodies) or len(set(args.bodies)) != len(args.bodies):
-        parser.error("body counts must be positive and unique")
     if args.samples < 2:
         parser.error("at least two samples are required for between-run SD")
     if args.steps < 2 or not math.isfinite(args.dt) or args.dt <= 0:
         parser.error("at least two steps and a finite positive dt are required")
     if not math.isfinite(args.theta) or args.theta < 0:
         parser.error("theta must be finite and nonnegative")
-    args.bodies.sort()
-    for count in args.bodies:
-        if not configurations(count, args.parallel, args.solvers, args.threads, args.engaging):
-            parser.error("no eligible solver/thread configurations at {} bodies".format(count))
     return args
 
 

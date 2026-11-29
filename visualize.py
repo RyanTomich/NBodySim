@@ -16,6 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from bench.run import archive_input
 
 
 ROOT = Path(__file__).resolve().parent
@@ -155,7 +156,7 @@ def publish(source, destination):
 
 def capture(args):
     validate_options(args)
-    source, executable = args.input.resolve(), args.app.resolve()
+    source, executable = args.input.absolute(), args.app.resolve()
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("simulator executable is missing or not executable; build it with make first")
     # Validate before reserving an output directory; parse the frozen copy again below.
@@ -169,7 +170,7 @@ def capture(args):
     with TemporaryDirectory(prefix=".capture-", dir=output) as temporary:
         work = Path(temporary)
         frozen_input, frozen_app = work / "input.txt", work / "app"
-        shutil.copyfile(source, frozen_input)
+        archive_input(source, frozen_input)
         shutil.copy2(executable, frozen_app)
         original = parse_state(frozen_input.read_text())
         positions = np.empty((len(schedule), len(original), 3), dtype=np.float64)
@@ -211,6 +212,9 @@ def capture(args):
                 "steps": schedule, "times": schedule * args.dt, "metadata": metadata}
         save_trajectory(work / "trajectory.npz", data)
         (work / "final.txt").write_text(final_text)
+        provenance = frozen_input.with_suffix(".source.json")
+        if provenance.is_file():
+            publish(provenance, output / provenance.name)
         for name in ("input.txt", "final.txt", "trajectory.npz"):
             publish(work / name, output / name)
     print("Trajectory: {}".format(output / "trajectory.npz"), flush=True)

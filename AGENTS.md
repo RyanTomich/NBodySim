@@ -54,7 +54,8 @@ Barnes–Hut variants, and FMM.
   directly to `figures/`. Add new figure types there; do not add plotting scripts
   under `bench/` or `results/`. Keep raw experiment data in `results/`.
 - `tests/data/` holds regression fixtures; `bench/data/` holds benchmark inputs.
-  Generated `bench/data/instance-*.txt` files are ignored. Keep persistent benchmark
+  New scenarios and their preparation tools live in `gen-scenario/`. Its
+  `inputs/` directory holds ignored generated and prepared states. Keep persistent benchmark
   artifacts in ignored `results/`.
 
 The Makefile automatically discovers C sources directly under `src/` and `tests/`.
@@ -255,25 +256,26 @@ callback consistency, malformed input, and saved-state round-tripping when relev
 
 ## Generating Additional Test Cases
 
-Use `generate_instance.py` when more random inputs are needed; it requires only
-Python 3's standard library. Run from the repository root:
+Use `gen-scenario/gen_uniform_scenario.py` for random inputs and
+`gen-scenario/prepare.py` to collect the saved catalog from completed studies.
+Both use Python 3's standard library. Run from the repository root.
 
 ```sh
-python3 generate_instance.py --n 1000 --L 10 \
+python3 gen-scenario/gen_uniform_scenario.py --n 1000 --L 10 \
   --w-min 1 --w-max 100 --v-max 3 --a-max 2 \
   --seed 42
 
 # Use the generated file directly with the application or benchmark runner.
 make
-./build/app bench/data/instance-n1000-seed42.txt 0.0001 10 > build/generated-final.txt
-python3 bench/run.py timing bench/data/instance-n1000-seed42.txt \
+./build/app gen-scenario/inputs/generated/instance-n1000-seed42.txt 0.0001 10 > build/generated-final.txt
+python3 bench/run.py timing gen-scenario/inputs/generated/instance-n1000-seed42.txt \
   --dt 0.0001 --steps 10 --samples 3
 ```
 
 Adjust the body count, bounds, and seed for the case being investigated. Keep
-generated benchmark files in `bench/data/`; place only intentional regression
+generated benchmark files in `gen-scenario/inputs/generated/`. Place only intentional regression
 fixtures in `tests/data/`. The default output is
-`bench/data/instance-n<N>-seed<SEED>.txt`, relative to the repository. Override
+`gen-scenario/inputs/generated/instance-n<N>-seed<SEED>.txt`, relative to the repository. Override
 it with `--output PATH`; missing parent directories are created. Record the arguments and seed to reproduce failures, and reuse
 the same saved files across implementations for timing comparisons. The output
 path is overwritten, so choose distinct filenames for cases you want to retain.

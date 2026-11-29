@@ -75,7 +75,7 @@ def main():
     parser.add_argument("--a-max", type=float, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--output", type=Path,
-                        help="output file (overwritten; default: bench/data/instance-[clusters-]nN-seedS.txt)")
+                        help="output file (overwritten; default: gen-scenario/inputs/generated/instance-[clusters-]nN-seedS.txt)")
     args = parser.parse_args()
 
     bounds = (args.w_min, args.w_max, args.v_max, args.a_max)
@@ -93,7 +93,7 @@ def main():
 
     if args.output is None:
         prefix = "instance-clusters" if args.distribution == "clusters" else "instance"
-        args.output = (Path(__file__).resolve().parent / "bench" / "data"
+        args.output = (Path(__file__).resolve().parent / "inputs" / "generated"
                        / f"{prefix}-n{args.n}-seed{args.seed}.txt")
 
     rng = random.Random(args.seed)

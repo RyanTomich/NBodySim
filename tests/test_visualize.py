@@ -69,6 +69,8 @@ class VisualizationTests(unittest.TestCase):
 
     def test_frozen_replay_and_archive_round_trip(self):
         original = self.input.read_text()
+        provenance = self.input.with_suffix(".source.json")
+        provenance.write_text('{"family": "orbit"}\n')
         calls = []
         parent_environment = os.environ.copy()
 
@@ -81,6 +83,7 @@ class VisualizationTests(unittest.TestCase):
             calls.append(int(command[-1]))
             # Changes to external files must not affect subsequent frames.
             self.input.write_text("changed")
+            provenance.write_text("changed")
             self.app.write_text("changed")
             state = visual.parse_state(original)
             state[:, 1] += int(command[-1])
@@ -98,6 +101,7 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual(data["positions"].dtype, np.float64)
         self.assertEqual(data["metadata"]["capture"], "faithful-replay")
         self.assertEqual((path.parent / "input.txt").read_text(), original)
+        self.assertEqual((path.parent / "input.source.json").read_text(), '{"family": "orbit"}\n')
         np.testing.assert_array_equal(visual.parse_state((path.parent / "final.txt").read_text())[:, 1:4],
                                       data["positions"][-1])
         with self.assertRaises(FileExistsError):

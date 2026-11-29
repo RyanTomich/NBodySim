@@ -68,6 +68,15 @@ def timing_summary(durations, steps):
             "stddev_seconds_per_step": statistics.stdev(per_step)}
 
 
+def archive_input(source, destination):
+    """Copy the scenario and its optional sibling provenance into a fresh run."""
+    source = Path(source)
+    shutil.copyfile(source, destination)
+    provenance = source.with_suffix(".source.json")
+    if provenance.is_file():
+        shutil.copyfile(provenance, destination.with_suffix(".source.json"))
+
+
 def read_state(path):
     """Read the saved instance format, rejecting malformed/nonfinite states."""
     tokens = path.read_text().split()
@@ -314,21 +323,23 @@ def experiment(args):
     try:
         binary = build_and_archive(directory)
         for index, path in enumerate(args.inputs, 1):
-            path = Path(path).resolve()
+            path = Path(path).absolute()
             name = f"{index:04d}-{re.sub(r'[^A-Za-z0-9_.-]', '_', path.stem)[:80]}"
             folder = directory / name
             folder.mkdir()
             try:
                 instance = folder / "input.txt"
-                shutil.copyfile(path, instance)
+                archive_input(path, instance)
                 status, summary = collect_timing(binary, instance, folder / "timing", args)
-                failed |= status["status"] != "ok"
+                ok = status["status"] == "ok"
                 if summary:
                     summaries.append({"instance": name, **summary})
-                if args.compare_n2 and status["status"] == "ok":
-                    failed |= not compare_n2(binary, instance, folder, args)
+                if args.compare_n2 and ok:
+                    ok = compare_n2(binary, instance, folder, args)
+                failed |= not ok
+                write_json(folder / "status.json", {"input": str(path), "status": "ok" if ok else "failed"})
             except OSError as error:
-                write_json(folder / "status.json", {"status": "failed", "error": str(error)})
+                write_json(folder / "status.json", {"input": str(path), "status": "failed", "error": str(error)})
                 failed = True
         fields = ["instance", "solver", "theta", "order", "integrator", "steps", "dt", "samples",
                   "mean_seconds_per_step", "variance_seconds_per_step_squared",

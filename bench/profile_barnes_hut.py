@@ -215,7 +215,7 @@ def experiment(args):
             folder = directory / ("{:04d}-".format(index) + Path(path).stem)
             folder.mkdir()
             instance = folder / "input.txt"
-            shutil.copyfile(path, instance)
+            runner.archive_input(path, instance)
             initial = runner.read_state(instance)
             if not initial:
                 raise ValueError("Phase profiling needs a nonempty input")
@@ -242,7 +242,7 @@ def experiment(args):
                                  "baseline_ms_per_step": 1000 * baseline_time(details),
                                  "speedup": reference_time / baseline_time(details)})
             runner.write_json(folder / "status.json", {"status": "ok", "threads": args.threads,
-                              "bitwise_equal_across_threads": True})
+                              "input": str(Path(path).absolute()), "bitwise_equal_across_threads": True})
         runner.write_csv(directory / "phase-summary.csv", list(all_summary[0]), all_summary)
         runner.write_csv(directory / "thread-summary.csv", list(speedups[0]), speedups)
         status["status"] = "ok"

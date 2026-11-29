@@ -1,11 +1,23 @@
-# Initial distributions
+# Create a scenario
 
-The catalog covers 88 saved initial states across 14 families. Run `prepare.py`
-to copy the states and their provenance from completed studies into `inputs/`.
+From the repository root, generate a seeded uniform cube with 1,000 bodies
+and pass its saved state to a local solver sweep.
+
+```sh
+python3 gen-scenario/gen_uniform_scenario.py --n 1000 --L 10 \
+  --w-min 1 --w-max 100 --v-max 3 --a-max 0 --seed 42
+python3 bench/compare_solvers.py --input gen-scenario/inputs/generated/instance-n1000-seed42.txt
+```
+
+Use `--distribution clusters` for eight Gaussian clusters. The corresponding
+filename is `instance-clusters-n1000-seed42.txt`. Use `--output PATH` to
+choose a different destination.
 
 ## Scenario catalog
 
-| Family (`inputs/` subfolder) | Body counts | States | Origin |
+The catalog covers 88 saved initial states across 14 families.
+
+| Family (`inputs/catalog/` subfolder) | Body counts | States | Origin |
 | --- | --- | ---: | --- |
 | `pbbs_cube`, `pbbs_shell`, `pbbs_plummer`, `pbbs_ball`, `pbbs_kuzmin` | 256, 1024, 4096, 10000 | 20 | Native PBBS distributions with equal masses and total mass 1. |
 | `synthetic_uniform`, `synthetic_clusters`, `synthetic_core_halo`, `synthetic_disk`, `synthetic_filament`, `synthetic_close_pairs`, `synthetic_unequal_masses` | 256, 2048, 10000 | 63 | Seeds 42, 43, and 44 at each size. Each cold start has zero velocity, total mass 1, and initial RMS radius 1. |
@@ -15,7 +27,7 @@ to copy the states and their provenance from completed studies into `inputs/`.
 Each input starts with the body count, followed by one row per body in the
 order `mass x y z vx vy vz ax ay az`. Each state has a sibling `.source.json`
 file. For example, the synthetic disk at 2048 bodies with seed 42 produces
-`inputs/synthetic_disk/n2048_seed42.txt` and `n2048_seed42.source.json`.
+`inputs/catalog/synthetic_disk/n2048_seed42.txt` and `n2048_seed42.source.json`.
 Families without a seed in the filename use names such as `pbbs_cube/n256.txt`.
 
 ## Preparation
@@ -23,7 +35,8 @@ Families without a seed in the filename use names such as `pbbs_cube/n256.txt`.
 From the repository root, collect the inputs from the saved studies with
 
 ```sh
-python3 experiments/distribution_suite/prepare.py
+python3 gen-scenario/prepare.py
+python3 bench/compare_solvers.py --input gen-scenario/inputs/catalog/synthetic_disk/n2048_seed42.txt
 ```
 
 By default, the script reads the repository-distribution study, two synthetic

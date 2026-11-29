@@ -22,6 +22,10 @@ import run as runner
 from plot import draw_parallel_sweep, load_solver_sweep, load_parallel_sweep, prepare_figures
 
 
+TWO_BODY = ROOT / "tests/data/two_body.txt"
+BENCH_INPUT = ROOT / "bench/data/1000.txt"
+
+
 class SolverSweepTests(unittest.TestCase):
     def test_relative_position_error_with_zero_reference_norm(self):
         reference = [[1.0] + [0.0] * 9]
@@ -30,34 +34,55 @@ class SolverSweepTests(unittest.TestCase):
         self.assertIsNone(runner.trajectory_errors(displaced, reference)[0]["relative_l2_error"])
 
     def test_default_workload(self):
-        args = sweep.parse_args([])
-        self.assertEqual(args.bodies, [1000, 5000, 10000, 20000, 50000])
+        args = sweep.parse_args(["--input", str(TWO_BODY)])
+        self.assertEqual(args.input, TWO_BODY)
         self.assertEqual(args.steps, 20)
         self.assertEqual(args.samples, 3)
         self.assertEqual(args.theta, 0.5)
-        self.assertEqual(args.distribution, "uniform")
 
-    def test_cluster_sweep_saves_distribution_and_rest_state(self):
+    def test_sweep_requires_one_file_and_rejects_generation_options(self):
+        inputs = ["--input", str(TWO_BODY)]
+        for argv in ([], [*inputs, str(TWO_BODY)], [*inputs, "--seed", "42"],
+                     [*inputs, "--distribution", "clusters"], [*inputs, "--bodies", "2"]):
+            with self.subTest(argv=argv), patch("sys.stderr"), self.assertRaises(SystemExit):
+                sweep.parse_args(argv)
+
+    def test_invalid_input_fails_before_build(self):
         with TemporaryDirectory() as temporary:
-            args = sweep.parse_args(["--distribution", "clusters", "--bodies", "64",
-                                     "--steps", "2", "--samples", "2", "--dt", "0.000001",
-                                     "--results-dir", temporary])
+            root = Path(temporary)
+            for text in ("0\n", "2\n1 0 0\n", "1\n-1 0 0 0 0 0 0 0 0 0\n"):
+                with self.subTest(text=text):
+                    source = root / "invalid.txt"
+                    source.write_text(text)
+                    args = sweep.parse_args(["--input", str(source), "--results-dir", temporary])
+                    with patch.object(sweep, "build") as build, patch("builtins.print"):
+                        self.assertEqual(sweep.experiment(args), 1)
+                        build.assert_not_called()
+            for status in root.glob("*/status.json"):
+                self.assertEqual(json.loads(status.read_text())["status"], "failed")
+
+    def test_file_sweep_archives_scenario_and_provenance(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "arbitrary name.txt"
+            source.write_bytes(BENCH_INPUT.read_bytes())
+            sidecar = source.with_suffix(".source.json")
+            sidecar.write_text('{"family": "test"}\n')
+            args = sweep.parse_args(["--input", str(source), "--steps", "2", "--samples", "2",
+                                     "--results-dir", str(root / "runs")])
             with patch.object(sweep, "build", return_value=ROOT / "build/bench_steps"), patch("builtins.print"):
                 self.assertEqual(sweep.experiment(args), 0)
-            directory = next(Path(temporary).iterdir())
-            status = json.loads((directory / "status.json").read_text())
-            self.assertEqual(status["status"], "ok")
-            self.assertEqual(status["settings"]["generator"],
-                             {"distribution": "clusters", "L": None, "w_min": 1,
-                              "w_max": 100, "v_max": 0, "a_max": 0})
-            initial = runner.read_state(directory / "64/input.txt")
-            self.assertTrue(all(row[4:] == [0] * 6 for row in initial))
-            self.assertTrue(all(abs(abs(value) - 1) < 2 for row in initial for value in row[1:4]))
-            self.assertEqual(len(load_solver_sweep(directory)[1]), 4)
+            directory = next((root / "runs").iterdir())
+            status, rows = load_solver_sweep(directory)
+            self.assertEqual(status["settings"]["bodies"], [1000])
+            self.assertEqual(status["input"], str(source))
+            self.assertEqual((directory / "1000/input.txt").read_bytes(), source.read_bytes())
+            self.assertEqual((directory / "1000/input.source.json").read_bytes(), sidecar.read_bytes())
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(all(row["reference_threads"] == "1" for row in rows))
 
     def test_parallel_defaults_and_overrides(self):
-        args = sweep.parse_args(["--parallel"])
-        self.assertEqual(args.bodies, [1000, 5000, 10000, 20000, 50000, 100000])
+        args = sweep.parse_args(["--input", str(TWO_BODY), "--parallel"])
         self.assertEqual(args.steps, 20)
         self.assertEqual(args.results_dir, ROOT / "results/parallel-sweep")
         self.assertEqual(sweep.PARALLEL_SERIES,
@@ -66,15 +91,14 @@ class SolverSweepTests(unittest.TestCase):
                           ("parallel-barnes-hut", 1), ("parallel-barnes-hut", 4), ("parallel-barnes-hut", 8),
                           ("grouped-barnes-hut", 1), ("grouped-barnes-hut", 4), ("grouped-barnes-hut", 8),
                           ("fmm", 1), ("fmm", 4), ("fmm", 8)))
-        self.assertEqual(sweep.parse_args(["--parallel", "--steps", "5"]).steps, 5)
+        self.assertEqual(sweep.parse_args(["--input", str(TWO_BODY), "--parallel", "--steps", "5"]).steps, 5)
 
     def test_engaging_matrix_and_reference(self):
-        args = sweep.parse_args(["--engaging"])
+        args = sweep.parse_args(["--input", str(TWO_BODY), "--engaging"])
         self.assertEqual((args.samples, args.steps, args.warmups), (3, 20, 1))
         self.assertEqual(args.solvers, ["n2", "grouped-barnes-hut", "fmm"])
         teams = {1000: [1, 4, 8, 16], 5000: [1, 4, 8, 16], 10000: [1, 4, 8, 16],
                  50000: [4, 8, 16], 100000: [8, 16]}
-        self.assertEqual(args.bodies, list(teams))
         for count, selected in teams.items():
             self.assertEqual(sweep.configurations(count, True, args.solvers, args.threads, True),
                              [("n2", t) for t in selected] +
@@ -84,8 +108,10 @@ class SolverSweepTests(unittest.TestCase):
                          [("n2", 1), ("n2", 4), ("fmm", 1), ("fmm", 4)])
 
     def test_engaging_array_partitions_every_configuration(self):
-        args = sweep.parse_args(["--engaging"])
-        points = sweep.sweep_status(args)["settings"]["configurations"]
+        args = sweep.parse_args(["--input", str(TWO_BODY), "--engaging"])
+        points = [{"bodies": n, "solver": solver, "threads": threads}
+                  for n in (1000, 5000, 10000, 50000, 100000)
+                  for solver, threads in sweep.configurations(n, True, args.solvers, args.threads, True)]
         self.assertEqual(engaging.assign_tasks(points), 7)
         groups = [[(p["bodies"], p["solver"], p["threads"]) for p in points if p["array_task"] == i]
                   for i in range(7)]
@@ -107,37 +133,45 @@ class SolverSweepTests(unittest.TestCase):
                 "SLURM_JOB_PARTITION": "mit_normal", "SLURM_JOB_ID": "41", "NBODY_SHARED_NODES": "0"}), \
                 patch.object(engaging, "worker_nodes", return_value=[]), \
                 patch.object(engaging, "submit_job", side_effect=["42", "43"]) as submit_job, \
-                patch.object(engaging, "SMALL_SWEEP_LIMIT", 16), \
+                patch.object(engaging, "SMALL_SWEEP_LIMIT", 1), \
                 patch.object(engaging, "worker_placement", return_value={}), patch("builtins.print"):
-            engaging.submit(["--bodies", "16", "32", "--threads", "1", "4", "--steps", "2",
-                             "--samples", "2", "--results-dir", temporary])
-            directory = next(Path(temporary).iterdir())
+            root = Path(temporary)
+            source = root / "test.txt"
+            source.write_bytes(BENCH_INPUT.read_bytes())
+            sidecar = source.with_suffix(".source.json")
+            sidecar.write_text('{"seed": 42}\n')
+            engaging.submit(["--input", str(source), "--threads", "1", "4", "--steps", "2",
+                             "--samples", "2", "--results-dir", str(root / "runs")])
+            directory = next((root / "runs").iterdir())
+            self.assertEqual((directory / "1000/input.source.json").read_bytes(), sidecar.read_bytes())
+            # Workers and merge only use the files archived during submission.
+            source.unlink()
+            sidecar.unlink()
             array, merge = [call.args[0] for call in submit_job.call_args_list]
-            self.assertIn("--array=0-3%4", array)
+            self.assertIn("--array=0-2%4", array)
             self.assertIn("--exclusive", array)
             self.assertIn("--dependency=afterok:41", array)
             self.assertIn("--dependency=afterany:42", merge)
             # Missing or interrupted elements must never produce a successful sweep.
-            engaging.worker(directory, 3)
             engaging.worker(directory, 0)
             with self.assertRaisesRegex(ValueError, "Incomplete task 1"):
                 engaging.merge(directory)
             self.assertFalse((directory / "parallel-sweep.csv").exists())
             engaging.worker(directory, 2)
-            engaging.worker(directory, 3)  # Whole curve is safe to retry.
+            engaging.worker(directory, 2)  # Whole curve is safe to retry.
             engaging.worker(directory, 1)
             engaging.merge(directory)
             status, rows = load_parallel_sweep(directory)
             self.assertEqual(status["status"], "ok")
-            self.assertEqual(len(rows), 12)
+            self.assertEqual(len(rows), 6)
             self.assertTrue(all(str(row["reference_threads"]) == "1" for row in rows))
-            self.assertTrue((directory / "32/fmm-4threads/distribution-error.csv").is_file())
+            self.assertTrue((directory / "1000/fmm-4threads/distribution-error.csv").is_file())
 
     @unittest.skipUnless((ROOT / "build/bench_steps_openmp").exists(), "requires OpenMP build")
     def test_warm_timing_only_subset_loads_without_reference(self):
         with TemporaryDirectory() as temporary:
             args = sweep.parse_args(["--engaging", "--threads", "4", "--solvers", "fmm",
-                                     "--bodies", "32", "--steps", "2", "--results-dir", temporary])
+                                     "--input", str(BENCH_INPUT), "--steps", "2", "--results-dir", temporary])
             with patch.object(sweep, "build", return_value=ROOT / "build/bench_steps_openmp"), \
                     patch("builtins.print"):
                 self.assertEqual(sweep.experiment(args), 0)
@@ -147,6 +181,7 @@ class SolverSweepTests(unittest.TestCase):
             self.assertEqual([(r["solver"], r["threads"], r["reference_threads"]) for r in rows],
                              [("fmm", 4, "")])
             self.assertFalse(list(folder.rglob("error.csv")))
+            self.assertFalse((folder / "1000/input.source.json").exists())
 
     def test_step_placement_requires_distinct_cores_on_one_socket(self):
         for required, topology, valid in [
@@ -175,7 +210,9 @@ class SolverSweepTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             directory = Path(temporary) / "run"
             directory.mkdir()
-            args = sweep.parse_args(["--parallel", "--bodies", "100000"])
+            source = Path(temporary) / "large.txt"
+            source.write_text("100000\n" + "1 0 0 0 0 0 0 0 0 0\n" * 100000)
+            args = sweep.parse_args(["--parallel", "--input", str(source)])
             final = runner.read_state(ROOT / "tests/data/two_body.txt")
             summary = {"mean_ms_per_step": 1.0, "stddev_ms_per_step": 0.1}
             with patch.object(runner, "create_experiment_directory", return_value=directory), \
@@ -196,9 +233,9 @@ class SolverSweepTests(unittest.TestCase):
             self.assertEqual(json.loads((directory / "status.json").read_text())["status"], "ok")
 
     def test_sample_count_override_and_validation(self):
-        self.assertEqual(sweep.parse_args(["--samples", "5"]).samples, 5)
+        self.assertEqual(sweep.parse_args(["--input", str(TWO_BODY), "--samples", "5"]).samples, 5)
         with patch("sys.stderr"), self.assertRaises(SystemExit):
-            sweep.parse_args(["--samples", "1"])
+            sweep.parse_args(["--input", str(TWO_BODY), "--samples", "1"])
 
     def test_thread_check_and_environment(self):
         record = {"openmp": True, "requested_threads": 4, "effective_threads": 4}
@@ -295,7 +332,7 @@ class SolverSweepTests(unittest.TestCase):
             folder = directory / "129"
             folder.mkdir()
             instance = folder / "input.txt"
-            subprocess.run([sys.executable, str(ROOT / "generate_instance.py"), "--n", "129",
+            subprocess.run([sys.executable, str(ROOT / "gen-scenario/gen_uniform_scenario.py"), "--n", "129",
                             "--L", "10", "--w-min", "1", "--w-max", "100", "--v-max", "3",
                             "--a-max", "0", "--seed", "42", "--output", str(instance)],
                            capture_output=True, check=True)
