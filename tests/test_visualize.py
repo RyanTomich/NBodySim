@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from scenario_fixture import write_uniform_scenario
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import visualize as visual
@@ -180,9 +182,10 @@ class VisualizationTests(unittest.TestCase):
 class SolverCaptureTests(unittest.TestCase):
     def test_replay_matches_each_solver_on_nontrivial_input(self):
         with TemporaryDirectory() as temporary:
+            input_path = Path(temporary) / "input.txt"
+            write_uniform_scenario(input_path)
             for solver in ("n2", "grouped-barnes-hut", "fmm"):
                 with self.subTest(solver=solver):
-                    input_path = ROOT / "bench/data/1000.txt"
                     args = visual.parser().parse_args([
                         "capture", str(input_path), "--solver", solver, "--dt", "0.0001",
                         "--steps", "3", "--every", "2", "--output-dir", str(Path(temporary) / solver)])

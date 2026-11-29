@@ -12,7 +12,7 @@ python3 bench/run.py timing tests/data/two_body.txt \
   --solver n2 --dt 0.01 --steps 100 --samples 3
 ```
 
-- **Initial conditions.** Use `tests/data/two_body.txt` for the orbit, `bench/data/1000.txt` for a 1,000-body system, or supply your own file. To generate a uniform or clustered system or prepare a saved catalog state, see the [scenario guide](gen-scenario/README.md).
+- **Initial conditions.** Use `tests/data/two_body.txt` for the orbit or supply your own saved state. To generate a uniform or clustered system or prepare a saved catalog state, see the [scenario guide](gen-scenario/README.md).
 - **Duration.** The example advances 100 steps of 0.01 time units each. Each of the three timing samples starts from the same input.
 - **Integrator.** Leapfrog is the default. Use `--integrator euler` for forward Euler, which uses the input accelerations for its first velocity update.
 
@@ -37,10 +37,14 @@ Open the directory printed after `Results:` to find the files from the two-body 
 
 ## Run the Engaging scaling benchmark
 
-From the repository root on the shared filesystem, submit one saved scenario per job.
+From the repository root on the shared filesystem, generate a 1,000-body scenario
+and submit it to Engaging. Each job takes one saved scenario.
 
 ```sh
-sbatch bench/engaging.sbatch --input bench/data/1000.txt
+scenario=gen-scenario/inputs/generated/instance-n1000-seed42.txt
+python3 gen-scenario/gen_uniform_scenario.py --n 1000 --L 10 \
+  --w-min 1 --w-max 100 --v-max 3 --a-max 2 --seed 42 --output "$scenario"
+sbatch bench/engaging.sbatch --input "$scenario"
 ```
 
 Preparation archives the supplied file and its optional `.source.json` sidecar,
@@ -58,13 +62,13 @@ governor. Workers verify the CPU model, single-socket affinity and effective
 OpenMP team sizes. The governor is a request to the site. Check the observed
 governors in `task-<index>.json`. Exclusive jobs can consume the full 96-core
 base allowance on one node. For more concurrency under that allowance,
-`NBODY_SHARED_NODES=1 sbatch bench/engaging.sbatch --input bench/data/1000.txt` requests only the cores
+`NBODY_SHARED_NODES=1 sbatch bench/engaging.sbatch --input "$scenario"` requests only the cores
 needed per worker. Jobs on shared nodes can contend for cache and memory bandwidth.
 [Engaging node inventory](https://orcd-docs.mit.edu/running-jobs/available-resources/) ·
 [Partition limits](https://orcd-docs.mit.edu/running-jobs/overview/)
 
 Pass workload options after the script name, for example
-`sbatch bench/engaging.sbatch --input bench/data/1000.txt --samples 10 --steps 40`. The preparation log
+`sbatch bench/engaging.sbatch --input "$scenario" --samples 10 --steps 40`. The preparation log
 `slurm-nbody-prepare-<jobid>.out` prints the result path and both downstream job
 IDs. The merge runs after all workers finish and checks every expected task. On
 success, `parallel-sweep.csv` contains all timings and comparisons to the
@@ -72,8 +76,8 @@ smallest eligible `n2` team for each size. For timing-only solver selections,
 the reference fields are empty. Check the run's `status.json`, the per-task
 status files, and `worker-<arrayid>_<index>.out` for failures.
 
-Use `python3 bench/compare_solvers.py --input bench/data/1000.txt` for a local
-solver sweep or `python3 bench/compare_rebound.py --smoke --input bench/data/1000.txt`
+Use `python3 bench/compare_solvers.py --input "$scenario"` for a local
+solver sweep or `python3 bench/compare_rebound.py --smoke --input "$scenario"`
 for a short REBOUND comparison. Each reads the body count from the archived file.
 
 ## Contribute to a solver

@@ -53,9 +53,9 @@ Barnes–Hut variants, and FMM.
   data paths, applies the shared paper style, and writes all figures as 600-dpi PNGs
   directly to `figures/`. Add new figure types there; do not add plotting scripts
   under `bench/` or `results/`. Keep raw experiment data in `results/`.
-- `tests/data/` holds regression fixtures; `bench/data/` holds benchmark inputs.
-  New scenarios and their preparation tools live in `gen-scenario/`. Its
-  `inputs/` directory holds ignored generated and prepared states. Keep persistent benchmark
+- `tests/data/` holds regression fixtures. Scenario preparation tools live in
+  `gen-scenario/`. Its `inputs/` directory holds ignored generated and prepared
+  benchmark inputs. Keep persistent benchmark
   artifacts in ignored `results/`.
 
 The Makefile automatically discovers C sources directly under `src/` and `tests/`.
@@ -146,15 +146,19 @@ State/workspace allocation, parsing, reset, validation, and output stay outside
 the measured call. Both integrators run without allocation or conversion.
 
 ```sh
+scenario=gen-scenario/inputs/generated/instance-n1000-seed42.txt
+python3 gen-scenario/gen_uniform_scenario.py --n 1000 --L 10 \
+    --w-min 1 --w-max 100 --v-max 3 --a-max 2 --seed 42 --output "$scenario"
+
 # Quick end-to-end check of every solver, including saved reference comparisons.
 for solver in n2 serial-barnes-hut parallel-barnes-hut grouped-barnes-hut fmm; do
-    python3 bench/run.py timing bench/data/1000.txt \
+    python3 bench/run.py timing "$scenario" \
         --dt 0.0001 --steps 10 --samples 3 --warmups 1 \
         --solver "$solver" --compare-n2 || break
 done
 
 # Timing: macOS or Linux; mean and sample variance of time per step over 30 runs.
-python3 bench/run.py timing bench/data/*.txt --dt 0.0001 --steps 10 --samples 30
+python3 bench/run.py timing gen-scenario/inputs/generated/*.txt --dt 0.0001 --steps 10 --samples 30
 ```
 
 The three-sample run verifies the workflow, not a reliable performance ranking.

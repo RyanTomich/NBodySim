@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from scenario_fixture import write_uniform_scenario
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
 sys.path.insert(0, str(ROOT / "figures"))
@@ -23,7 +25,6 @@ from plot import draw_parallel_sweep, load_solver_sweep, load_parallel_sweep, pr
 
 
 TWO_BODY = ROOT / "tests/data/two_body.txt"
-BENCH_INPUT = ROOT / "bench/data/1000.txt"
 
 
 class SolverSweepTests(unittest.TestCase):
@@ -65,7 +66,7 @@ class SolverSweepTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "arbitrary name.txt"
-            source.write_bytes(BENCH_INPUT.read_bytes())
+            write_uniform_scenario(source)
             sidecar = source.with_suffix(".source.json")
             sidecar.write_text('{"family": "test"}\n')
             args = sweep.parse_args(["--input", str(source), "--steps", "2", "--samples", "2",
@@ -137,7 +138,7 @@ class SolverSweepTests(unittest.TestCase):
                 patch.object(engaging, "worker_placement", return_value={}), patch("builtins.print"):
             root = Path(temporary)
             source = root / "test.txt"
-            source.write_bytes(BENCH_INPUT.read_bytes())
+            write_uniform_scenario(source)
             sidecar = source.with_suffix(".source.json")
             sidecar.write_text('{"seed": 42}\n')
             engaging.submit(["--input", str(source), "--threads", "1", "4", "--steps", "2",
@@ -170,12 +171,15 @@ class SolverSweepTests(unittest.TestCase):
     @unittest.skipUnless((ROOT / "build/bench_steps_openmp").exists(), "requires OpenMP build")
     def test_warm_timing_only_subset_loads_without_reference(self):
         with TemporaryDirectory() as temporary:
+            source = Path(temporary) / "input.txt"
+            write_uniform_scenario(source)
+            runs = Path(temporary) / "runs"
             args = sweep.parse_args(["--engaging", "--threads", "4", "--solvers", "fmm",
-                                     "--input", str(BENCH_INPUT), "--steps", "2", "--results-dir", temporary])
+                                     "--input", str(source), "--steps", "2", "--results-dir", str(runs)])
             with patch.object(sweep, "build", return_value=ROOT / "build/bench_steps_openmp"), \
                     patch("builtins.print"):
                 self.assertEqual(sweep.experiment(args), 0)
-            folder = next(Path(temporary).iterdir())
+            folder = next(runs.iterdir())
             status, rows = load_parallel_sweep(folder)
             self.assertEqual(status["settings"]["warmups"], 1)
             self.assertEqual([(r["solver"], r["threads"], r["reference_threads"]) for r in rows],
@@ -332,10 +336,7 @@ class SolverSweepTests(unittest.TestCase):
             folder = directory / "129"
             folder.mkdir()
             instance = folder / "input.txt"
-            subprocess.run([sys.executable, str(ROOT / "gen-scenario/gen_uniform_scenario.py"), "--n", "129",
-                            "--L", "10", "--w-min", "1", "--w-max", "100", "--v-max", "3",
-                            "--a-max", "0", "--seed", "42", "--output", str(instance)],
-                           capture_output=True, check=True)
+            write_uniform_scenario(instance, bodies=129, max_acceleration=0)
             args = SimpleNamespace(dt=0.0001, steps=3, theta=0.5,
                                    parallel=parallel, samples=3, integrator=integrator)
             rows = []
