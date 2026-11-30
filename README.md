@@ -12,7 +12,7 @@ python3 bench/run.py timing tests/data/two_body.txt \
   --solver n2 --dt 0.01 --steps 100 --samples 3
 ```
 
-- **Initial conditions.** Use `tests/data/two_body.txt` for the orbit or supply your own saved state. To generate a uniform or clustered system or prepare a saved catalog state, see the [scenario guide](gen-scenario/README.md).
+- **Initial conditions.** Use `tests/data/two_body.txt` for the orbit or supply your own saved state. To use a checked-in catalog state or generate a uniform or clustered system, see the [scenario guide](gen-scenario/README.md).
 - **Duration.** The example advances 100 steps of 0.01 time units each. Each of the three timing samples starts from the same input.
 - **Integrator.** Leapfrog is the default. Use `--integrator euler` for forward Euler, which uses the input accelerations for its first velocity update.
 

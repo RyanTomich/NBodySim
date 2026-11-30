@@ -1,1 +1,2 @@
-/inputs/
+/inputs/*
+!/inputs/catalog/

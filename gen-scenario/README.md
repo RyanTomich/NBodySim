@@ -15,7 +15,12 @@ choose a different destination.
 
 ## Scenario catalog
 
-The catalog covers 88 saved initial states across 14 families.
+Every checkout includes 88 saved initial states across 14 families in
+`gen-scenario/inputs/catalog/`. Use a state directly from the repository root.
+
+```sh
+python3 bench/compare_solvers.py --input gen-scenario/inputs/catalog/synthetic_disk/n2048_seed42.txt
+```
 
 | Family (`inputs/catalog/` subfolder) | Body counts | States | Origin |
 | --- | --- | ---: | --- |
@@ -30,21 +35,22 @@ file. For example, the synthetic disk at 2048 bodies with seed 42 produces
 `inputs/catalog/synthetic_disk/n2048_seed42.txt` and `n2048_seed42.source.json`.
 Families without a seed in the filename use names such as `pbbs_cube/n256.txt`.
 
-## Preparation
+## Rebuild the catalog from saved studies (optional)
 
-From the repository root, collect the inputs from the saved studies with
+If you have the original study results, you can rebuild a separate copy of
+the catalog and compare it with the checked-in files.
 
 ```sh
-python3 gen-scenario/prepare.py
-python3 bench/compare_solvers.py --input gen-scenario/inputs/catalog/synthetic_disk/n2048_seed42.txt
+python3 gen-scenario/prepare.py --output gen-scenario/inputs/rebuilt
 ```
 
 By default, the script reads the repository-distribution study, two synthetic
 studies, and the revised spiral-merger movie study. Use `--repository-study`,
 `--synthetic-studies`, and `--spiral-study` for alternate source directories,
-or `--output` to choose the destination.
+or `--output` to choose the destination. The default destination is `inputs/catalog/`
+under `gen-scenario/`.
 
 Before copying, the script checks body counts, finite state values, positive
 masses, and unique positions. It preserves the source bytes and refuses to
-overwrite a locally modified input. Git ignores the prepared `inputs/`
-directory. Copy that directory as a unit to keep each state with its provenance.
+overwrite a locally modified input. Git tracks the catalog and ignores other
+directories under `inputs/`, including `generated/` and `rebuilt/`.

@@ -54,9 +54,9 @@ Barnes–Hut variants, and FMM.
   directly to `figures/`. Add new figure types there; do not add plotting scripts
   under `bench/` or `results/`. Keep raw experiment data in `results/`.
 - `tests/data/` holds regression fixtures. Scenario preparation tools live in
-  `gen-scenario/`. Its `inputs/` directory holds ignored generated and prepared
-  benchmark inputs. Keep persistent benchmark
-  artifacts in ignored `results/`.
+  `gen-scenario/`. Its tracked `inputs/catalog/` contains saved states and their
+  provenance. Keep locally generated inputs in ignored `inputs/generated/`
+  and persistent benchmark artifacts in ignored `results/`.
 
 The Makefile automatically discovers C sources directly under `src/` and `tests/`.
 
@@ -260,8 +260,9 @@ callback consistency, malformed input, and saved-state round-tripping when relev
 
 ## Generating Additional Test Cases
 
-Use `gen-scenario/gen_uniform_scenario.py` for random inputs and
-`gen-scenario/prepare.py` to collect the saved catalog from completed studies.
+Use the checked-in states in `gen-scenario/inputs/catalog/` directly, or generate
+random inputs with `gen-scenario/gen_uniform_scenario.py`. The optional
+`gen-scenario/prepare.py` script rebuilds the catalog from completed studies.
 Both use Python 3's standard library. Run from the repository root.
 
 ```sh
