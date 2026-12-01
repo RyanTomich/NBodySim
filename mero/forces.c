@@ -1,4 +1,5 @@
 #include "nbody.h"
+#include <stdint.h>
 
 constexpr int N_LOCAL = 40;
 constexpr int N_LOCAL_RATE = 13;
@@ -41,6 +42,9 @@ static bool lists_stale;
 static double t_build, eps2, theta2;
 static int *tree_order, *place_in_tree, *leaf_of;
 static double *line_x, *line_v, *line_m;
+static bool *active_in_tree;
+static Force *direct_sums;
+static size_t direct_capacity;
 
 void forces_init(void) {
   tree_order = malloc(sizeof(int) * N);
@@ -61,6 +65,11 @@ void forces_free(void) {
   free(line_x);
   free(line_v);
   free(line_m);
+  free(active_in_tree);
+  free(direct_sums);
+  active_in_tree = NULL;
+  direct_sums = NULL;
+  direct_capacity = 0;
 }
 
 static void push(IntList *list, int value) {
@@ -220,27 +229,38 @@ void update_tree_after_kicks(const int *kicked, int n, double t) {
   }
 }
 
+typedef struct {
+  double inv_r, inv_r3, jerk_direction[3];
+} PlummerPair;
+
+// Geometry shared by both endpoints. r and u point from target to source.
+static inline PlummerPair plummer_pair(const double *r, const double *u) {
+  const double inv_r2 = 1 / (dot3(r, r) + eps2), inv_r = sqrt(inv_r2);
+  const double radial = 3 * dot3(r, u) * inv_r2;
+  PlummerPair pair = {.inv_r = inv_r, .inv_r3 = inv_r * inv_r2};
+  for (int k = 0; k < 3; ++k) pair.jerk_direction[k] = u[k] - radial * r[k];
+  return pair;
+}
+
 static void sum_lines(const double *y, const double *w, int q_begin, int q_end, double dt,
                       Force *f) {
-  const double e2 = eps2;
   double ax = 0, ay = 0, az = 0, jx = 0, jy = 0, jz = 0, pot = 0;
 #pragma omp simd reduction(+ : ax, ay, az, jx, jy, jz, pot)
   for (int q = q_begin; q < q_end; ++q) {
-    const double dx = line_x[3 * q] + line_v[3 * q] * dt - y[0];
-    const double dy = line_x[3 * q + 1] + line_v[3 * q + 1] * dt - y[1];
-    const double dz = line_x[3 * q + 2] + line_v[3 * q + 2] * dt - y[2];
-    const double ux = line_v[3 * q] - w[0], uy = line_v[3 * q + 1] - w[1],
-                 uz = line_v[3 * q + 2] - w[2];
-    const double inv_r2 = 1 / (dx * dx + dy * dy + dz * dz + e2), inv_r = sqrt(inv_r2);
-    const double m_r = line_m[q] * inv_r, m_r3 = m_r * inv_r2;
-    const double rv3 = 3 * (dx * ux + dy * uy + dz * uz) * inv_r2;
-    ax += m_r3 * dx;
-    ay += m_r3 * dy;
-    az += m_r3 * dz;
-    jx += m_r3 * (ux - rv3 * dx);
-    jy += m_r3 * (uy - rv3 * dy);
-    jz += m_r3 * (uz - rv3 * dz);
-    pot -= m_r;
+    double r[3], u[3];
+    for (int k = 0; k < 3; ++k) {
+      r[k] = line_x[3 * q + k] + line_v[3 * q + k] * dt - y[k];
+      u[k] = line_v[3 * q + k] - w[k];
+    }
+    const PlummerPair pair = plummer_pair(r, u);
+    const double scale = line_m[q] * pair.inv_r3;
+    ax += scale * r[0];
+    ay += scale * r[1];
+    az += scale * r[2];
+    jx += scale * pair.jerk_direction[0];
+    jy += scale * pair.jerk_direction[1];
+    jz += scale * pair.jerk_direction[2];
+    pot -= line_m[q] * pair.inv_r;
   }
   f->acc[0] += ax;
   f->acc[1] += ay;
@@ -447,7 +467,7 @@ static void add_item(int j, int c) {
 
 static void split_into_subtrees(int j, const double *y, int c, int depth, double dt) {
   const Cell *cell = &cells[c];
-  if (depth == 2 || is_leaf(cell) || (params.method != DIRECT && bh_accepts(cell, y, dt))) {
+  if (depth == 2 || is_leaf(cell) || bh_accepts(cell, y, dt)) {
     add_item(j, c);
     return;
   }
@@ -455,9 +475,156 @@ static void split_into_subtrees(int j, const double *y, int c, int depth, double
     if (cell->child[k] >= 0) split_into_subtrees(j, y, cell->child[k], depth + 1, dt);
 }
 
+static inline void direct_single(int target, double dt, Force *f) {
+  const Particle *p = &particles[target];
+  const int self = place_in_tree[target];
+  double a[3] = {}, jerk[3] = {}, pot = 0;
+#pragma omp simd reduction(+ : a[:3], jerk[:3], pot)
+  for (int q = 0; q < N; ++q) {
+    if (q == self) continue;
+    double r[3], u[3];
+    for (int k = 0; k < 3; ++k) {
+      r[k] = line_x[3 * q + k] + dt * line_v[3 * q + k] - p->x[k];
+      u[k] = line_v[3 * q + k] - p->v[k];
+    }
+    const PlummerPair pair = plummer_pair(r, u);
+    const double scale = line_m[q] * pair.inv_r3;
+    add_scaled3(a, scale, r);
+    add_scaled3(jerk, scale, pair.jerk_direction);
+    pot -= line_m[q] * pair.inv_r;
+  }
+  add_scaled3(f->acc, 1, a);
+  add_scaled3(f->jerk, 1, jerk);
+  f->pot += pot;
+}
+
+static constexpr int DIRECT_BLOCK_SIZE = 64;
+
+// Pack a source block for this worker's target rows; SIMD lanes span sources.
+static inline void direct_block(int n, const int *ids, int begin, bool paired, double dt,
+                                int first_target, int target_stride, Force *local) {
+  const int limit = paired ? n : N;
+  double x[3][DIRECT_BLOCK_SIZE], v[3][DIRECT_BLOCK_SIZE], mass[DIRECT_BLOCK_SIZE];
+  double reaction_a[3][DIRECT_BLOCK_SIZE] = {}, reaction_j[3][DIRECT_BLOCK_SIZE] = {};
+  double reaction_p[DIRECT_BLOCK_SIZE] = {};
+  int count = 0;
+  for (int i = begin; i < limit && i - begin < DIRECT_BLOCK_SIZE; ++i) {
+    if (!paired && active_in_tree[i]) continue;
+    const Particle *p = paired ? &particles[ids[i]] : NULL;
+    for (int k = 0; k < 3; ++k) {
+      v[k][count] = paired ? p->v[k] : line_v[3 * i + k];
+      x[k][count] = paired ? p->x[k] : line_x[3 * i + k] + dt * v[k][count];
+    }
+    mass[count] = paired ? p->m : line_m[i];
+    ++count;
+  }
+  if (!count) return;
+  // For active sources, evaluate only pairs with an earlier target in ids.
+  const int targets = paired ? begin + count - 1 : n;
+  for (int64_t i = first_target; i < targets; i += target_stride) {
+    const Particle *p = &particles[ids[i]];
+    const int first = paired && i >= begin ? (int)(i - begin) + 1 : 0;
+    double a[3] = {}, jerk[3] = {}, pot = 0;
+#pragma omp simd reduction(+ : a[:3], jerk[:3], pot)
+    for (int j = first; j < count; ++j) {
+      double r[3], u[3];
+      for (int k = 0; k < 3; ++k) {
+        r[k] = x[k][j] - p->x[k];
+        u[k] = v[k][j] - p->v[k];
+      }
+      const PlummerPair pair = plummer_pair(r, u);
+      const double scale = mass[j] * pair.inv_r3;
+      add_scaled3(a, scale, r);
+      add_scaled3(jerk, scale, pair.jerk_direction);
+      pot -= mass[j] * pair.inv_r;
+      if (paired) {
+        const double reaction_scale = p->m * pair.inv_r3;
+        for (int k = 0; k < 3; ++k) {
+          reaction_a[k][j] -= reaction_scale * r[k];
+          reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
+        }
+        reaction_p[j] -= p->m * pair.inv_r;
+      }
+    }
+    add_scaled3(local[i].acc, 1, a);
+    add_scaled3(local[i].jerk, 1, jerk);
+    local[i].pot += pot;
+  }
+  if (!paired) return;
+  for (int j = 0; j < count; ++j) {
+    Force *f = &local[begin + j];
+    for (int k = 0; k < 3; ++k) {
+      f->acc[k] += reaction_a[k][j];
+      f->jerk[k] += reaction_j[k][j];
+    }
+    f->pot += reaction_p[j];
+  }
+}
+
+void exact_forces(int n, const int *ids, double t, Force *out) {
+  if (n == 0) return;
+  const double dt = t - t_build;
+  if (n == 1) {
+    *out = (Force){};
+    direct_single(ids[0], dt, out);
+    return;
+  }
+  const size_t workers = omp_get_max_threads();
+  if (workers > SIZE_MAX / sizeof *direct_sums / n) abort();
+  const size_t needed = workers > 1 ? workers * n : 0;
+  if (needed > direct_capacity) {
+    direct_sums = realloc(direct_sums, needed * sizeof *direct_sums);
+    if (!direct_sums) abort();
+    direct_capacity = needed;
+  }
+  if (n < N) {
+    if (!active_in_tree) active_in_tree = calloc(N, sizeof *active_in_tree);
+    if (!active_in_tree) abort();
+    for (int i = 0; i < n; ++i) active_in_tree[place_in_tree[ids[i]]] = true;
+  }
+#pragma omp parallel if (workers > 1)
+  {
+    const int worker = omp_get_thread_num(), team = omp_get_num_threads();
+    Force *local = team == 1 ? out : direct_sums + (size_t)worker * n;
+    memset(local, 0, n * sizeof *local);
+    // A paired target row belongs to the same worker across all source blocks.
+    if (worker < n - 1) {
+      for (int b = 0; b < (n - 1) / DIRECT_BLOCK_SIZE + 1; ++b)
+        direct_block(n, ids, b * DIRECT_BLOCK_SIZE, true, dt, worker, team, local);
+    }
+    if (n < N) {
+#pragma omp for schedule(static) nowait
+      for (int b = 0; b < (N - 1) / DIRECT_BLOCK_SIZE + 1; ++b)
+        direct_block(n, ids, b * DIRECT_BLOCK_SIZE, false, dt, 0, 1, local);
+    }
+    if (team > 1) {
+      // Finish both pair passes before reading other workers' sums or clearing flags.
+#pragma omp barrier
+#pragma omp for schedule(static) nowait
+      for (int j = 0; j < n; ++j) {
+        Force f = {};
+        for (int w = 0; w < team; ++w) {
+          const Force *part = &direct_sums[(size_t)w * n + j];
+          add_scaled3(f.acc, 1, part->acc);
+          add_scaled3(f.jerk, 1, part->jerk);
+          f.pot += part->pot;
+        }
+        out[j] = f;
+        if (n < N) active_in_tree[place_in_tree[ids[j]]] = false;
+      }
+    } else if (n < N) {
+      for (int j = 0; j < n; ++j) active_in_tree[place_in_tree[ids[j]]] = false;
+    }
+  }
+}
+
 void compute_forces(int n, const int *ids, double t, Force *out) {
   static Force *partial;
   static int partial_capacity;
+  if (params.method == DIRECT) {
+    exact_forces(n, ids, t, out);
+    return;
+  }
   const double dt = t - t_build;
   const int n_threads = omp_get_max_threads();
   const bool use_fmm = params.method == FMM && fabs(dt) <= params.rebuild_interval;
@@ -473,13 +640,10 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
 #pragma omp parallel for schedule(dynamic, 1 + n_items / (256 * n_threads))
   for (int w = 0; w < n_items; ++w) {
     const int i = ids[items[w].j];
-    const Cell *c = &cells[items[w].c];
     Force f = {};
     const double *y = particles[i].x, *v = particles[i].v;
     if (use_fmm)
       fmm_sum(y, v, leaf_of[i], dt, &f);
-    else if (params.method == DIRECT)
-      sum_lines(y, v, c->first, c->first + c->count, dt, &f);
     else
       bh_walk(y, v, items[w].c, dt, &f);
     partial[w] = f;
@@ -493,12 +657,4 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
   for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
   for (int q = 0; q < used_cells.n; ++q) fmm_cells[used_cells.item[q]].n_users = 0;
   used_cells.n = 0;
-}
-
-void exact_forces(int n, const int *ids, double t, Force *out) {
-#pragma omp parallel for schedule(dynamic, 64)
-  for (int j = 0; j < n; ++j) {
-    out[j] = (Force){.pot = particles[ids[j]].m / params.eps};
-    sum_lines(particles[ids[j]].x, particles[ids[j]].v, 0, N, t - t_build, &out[j]);
-  }
 }
