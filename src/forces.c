@@ -306,11 +306,12 @@ static inline PlummerPair plummer_pair(const double *r, const double *u) {
   return pair;
 }
 
-static void sum_lines(const double *y, const double *w, int q_begin, int q_end, double dt,
-                      Force *f) {
+static void sum_lines(const double *y, const double *w, int q_begin, int q_end, int self,
+                      double dt, Force *f) {
   double ax = 0, ay = 0, az = 0, jx = 0, jy = 0, jz = 0, pot = 0;
 #pragma omp simd reduction(+ : ax, ay, az, jx, jy, jz, pot)
   for (int q = q_begin; q < q_end; ++q) {
+    if (q == self) continue;
     double r[3], u[3];
     for (int k = 0; k < 3; ++k) {
       r[k] = line_x[3 * q + k] + line_v[3 * q + k] * dt - y[k];
@@ -487,15 +488,15 @@ static void prepare_local_expansions(int n, const int *ids, double dt) {
   }
 }
 
-static void bh_walk(const double *y, const double *w, int c, double dt, Force *f) {
+static void bh_walk(const double *y, const double *w, int c, int self, double dt, Force *f) {
   int stack[512], top = 0;
   stack[top++] = c;
   while (top) {
     const Cell *cell = &cells[stack[--top]];
-    if (bh_accepts(cell, y, dt)) {
+    if ((self < cell->first || self >= cell->first + cell->count) && bh_accepts(cell, y, dt)) {
       multipole_to_point(y, w, cell, dt, f);
     } else if (is_leaf(cell)) {
-      sum_lines(y, w, cell->first, cell->first + cell->count, dt, f);
+      sum_lines(y, w, cell->first, cell->first + cell->count, self, dt, f);
     } else {
       for (int k = 0; k < 8; ++k)
         if (cell->child[k] >= 0) stack[top++] = cell->child[k];
@@ -520,7 +521,8 @@ static void bh_walk_leaf(const Cell *leaf, const int *ids, double dt, Force *out
   if (leaf->n_active == 1 || span > 2 * leaf->half_size) {
     for (int a = 0; a < leaf->n_active; ++a) {
       const Particle *p = &particles[ids[slots[a]]];
-      bh_walk(p->x, p->v, 0, dt, &out[slots[a]]);
+      const int self = eps2 == 0 ? place_in_tree[ids[slots[a]]] : -1;
+      bh_walk(p->x, p->v, 0, self, dt, &out[slots[a]]);
     }
     return;
   }
@@ -542,7 +544,8 @@ static void bh_walk_leaf(const Cell *leaf, const int *ids, double dt, Force *out
     } else if (is_leaf(c)) {
       for (int a = 0; a < leaf->n_active; ++a) {
         const Particle *p = &particles[ids[slots[a]]];
-        sum_lines(p->x, p->v, c->first, c->first + c->count, dt, &out[slots[a]]);
+        const int self = eps2 == 0 ? place_in_tree[ids[slots[a]]] : -1;
+        sum_lines(p->x, p->v, c->first, c->first + c->count, self, dt, &out[slots[a]]);
       }
     } else {
       for (int k = 0; k < 8; ++k)
@@ -551,7 +554,7 @@ static void bh_walk_leaf(const Cell *leaf, const int *ids, double dt, Force *out
   }
 }
 
-static void fmm_sum(const double *y, const double *w, int leaf, double dt, Force *f) {
+static void fmm_sum(const double *y, const double *w, int leaf, int self, double dt, Force *f) {
   for (int c = leaf; c >= 0; c = cells[c].parent) {
     const FmmCell *fc = &fmm_cells[c];
     if (fc->n_users >= params.fmm_min_share) {
@@ -568,7 +571,7 @@ static void fmm_sum(const double *y, const double *w, int leaf, double dt, Force
     if (near->item[k] != leaf && bh_accepts(b, y, dt))
       multipole_to_point(y, w, b, dt, f);
     else
-      sum_lines(y, w, b->first, b->first + b->count, dt, f);
+      sum_lines(y, w, b->first, b->first + b->count, self, dt, f);
   }
 }
 
@@ -769,7 +772,8 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
       bh_walk_leaf(leaf, ids, dt, out);
       leaf->n_active = 0;
     }
-    for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
+    if (params.eps > 0)
+      for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
     return;
   }
   const bool use_fmm = params.method == FMM && fabs(dt) <= params.rebuild_interval;
@@ -787,10 +791,12 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
     const int i = ids[items[w].j];
     Force f = {};
     const double *y = particles[i].x, *v = particles[i].v;
+    // Predicted source coordinates may differ from the target by roundoff.
+    const int self = eps2 == 0 ? place_in_tree[i] : -1;
     if (use_fmm)
-      fmm_sum(y, v, leaf_of[i], dt, &f);
+      fmm_sum(y, v, leaf_of[i], self, dt, &f);
     else
-      bh_walk(y, v, items[w].c, dt, &f);
+      bh_walk(y, v, items[w].c, self, dt, &f);
     partial[w] = f;
   }
   memset(out, 0, sizeof(Force) * n);
@@ -799,7 +805,8 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
     add_scaled3(out[items[w].j].jerk, 1, partial[w].jerk);
     out[items[w].j].pot += partial[w].pot;
   }
-  for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
+  if (params.eps > 0)
+    for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
   for (int q = 0; q < used_cells.n; ++q) fmm_cells[used_cells.item[q]].n_users = 0;
   used_cells.n = 0;
 }

@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
   const int steps = parse_count(argv[3], 1);
   const int samples = parse_count(argv[4], 2);
   const int warmups = parse_count(argv[5], 0);
-  p.eps = parse_number(argv[9], false);
+  p.eps = parse_number(argv[9], true);
   p.recenter = false;
   p.mode = GLOBAL;
   if (strcmp(argv[8], "n2") == 0) p.method = DIRECT;
@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Unknown solver: %s\n", argv[8]);
     return 2;
   }
-  if ((argc == 11 && p.method != BH) || !isfinite(steps * p.dt_global) || p.eps * p.eps == 0 || !isfinite(p.eps * p.eps)) {
+  if ((argc == 11 && p.method != BH) || !isfinite(steps * p.dt_global) || (p.eps > 0 && p.eps * p.eps == 0) || !isfinite(p.eps * p.eps)) {
     fprintf(stderr, "Invalid theta argument, duration, or squared softening\n");
     return 2;
   }
