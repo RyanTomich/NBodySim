@@ -16,6 +16,7 @@ typedef struct {
   int child[8];
   int parent;
   int first, count;
+  int n_active;
   double center[3];
   double half_size;
   double radius;
@@ -41,6 +42,7 @@ static int n_cells, cell_capacity, fmm_capacity;
 static bool lists_stale;
 static double t_build, eps2, theta2;
 static int *tree_order, *place_in_tree, *leaf_of;
+static int *bh_slots, *bh_leaves;
 static double *line_x, *line_v, *line_m;
 static bool *active_in_tree;
 static Force *direct_sums;
@@ -50,6 +52,10 @@ void forces_init(void) {
   tree_order = malloc(sizeof(int) * N);
   place_in_tree = malloc(sizeof(int) * N);
   leaf_of = malloc(sizeof(int) * N);
+  if (params.method == BH) {
+    bh_slots = malloc(sizeof *bh_slots * N);
+    bh_leaves = malloc(sizeof *bh_leaves * N);
+  }
   line_x = malloc(sizeof(double) * 3 * N);
   line_v = malloc(sizeof(double) * 3 * N);
   line_m = malloc(sizeof(double) * N);
@@ -62,6 +68,9 @@ void forces_free(void) {
   free(tree_order);
   free(place_in_tree);
   free(leaf_of);
+  free(bh_slots);
+  free(bh_leaves);
+  bh_slots = bh_leaves = NULL;
   free(line_x);
   free(line_v);
   free(line_m);
@@ -134,6 +143,62 @@ static void split_cell(int ci, const double *pos, int *scratch, int depth) {
 
 static void build_fmm_lists(void);
 
+static void add_child_moments(Cell *parent, const Cell *child) {
+  Moments *p = &parent->moments;
+  const Moments *c = &child->moments;
+  double h[3];
+  sub3(child->center, parent->center, h);
+  p->mass += c->mass;
+  for (int a = 0; a < 3; ++a) {
+    p->D[0][a] += c->D[0][a] + c->mass * h[a];
+    p->D[1][a] += c->D[1][a];
+    for (int b = 0; b < 3; ++b) {
+      const int ab = 3 * a + b;
+      p->S[0][ab] += c->S[0][ab] + h[a] * c->D[0][b] + c->D[0][a] * h[b]
+                      + c->mass * h[a] * h[b];
+      p->S[1][ab] += c->S[1][ab] + h[a] * c->D[1][b] + c->D[1][a] * h[b];
+      p->S[2][ab] += c->S[2][ab];
+    }
+  }
+}
+
+static void summarize_cell(int ci, const double *pos) {
+  Cell *c = &cells[ci];
+  double radius2 = 0;
+  if (is_leaf(c)) {
+    double speed2 = 0;
+    for (int q = c->first; q < c->first + c->count; ++q) {
+      const int j = tree_order[q];
+      const Particle *p = &particles[j];
+      double d[3];
+      sub3(pos + 3 * j, c->center, d);
+      c->moments.mass += p->m;
+      add_line(&c->moments, p->m, d, p->v);
+      radius2 = fmax(radius2, dot3(d, d));
+      speed2 = fmax(speed2, dot3(p->v, p->v));
+      leaf_of[j] = ci;
+    }
+    c->max_speed = sqrt(speed2);
+  } else {
+    for (int k = 0; k < 8; ++k) {
+      const int child = c->child[k];
+      if (child < 0) continue;
+      summarize_cell(child, pos);
+    }
+    // The opening test uses the farthest particle from this cell's own center.
+    for (int q = c->first; q < c->first + c->count; ++q)
+      radius2 = fmax(radius2, dist2(pos + 3 * tree_order[q], c->center));
+    for (int k = 0; k < 8; ++k) {
+      if (c->child[k] < 0) continue;
+      const Cell *child = &cells[c->child[k]];
+      add_child_moments(c, child);
+      c->max_speed = fmax(c->max_speed, child->max_speed);
+    }
+  }
+  c->radius = sqrt(radius2);
+  c->list_speed = (1 + params.list_speed_margin) * c->max_speed;
+}
+
 void build_tree(double t) {
   double *pos = malloc(sizeof(double) * 3 * N), center[3], extent = 0;
   double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
@@ -155,25 +220,7 @@ void build_tree(double t) {
   new_cell(-1, center, extent / 2 * 1.0001 + 1e-12, 0, N);
   split_cell(0, pos, scratch, 0);
 
-#pragma omp parallel for schedule(dynamic, 32)
-  for (int ci = 0; ci < n_cells; ++ci) {
-    Cell *c = &cells[ci];
-    const bool leaf = is_leaf(c);
-    double radius2 = 0, speed2 = 0;
-    for (int q = c->first; q < c->first + c->count; ++q) {
-      const Particle *p = &particles[tree_order[q]];
-      double d[3];
-      sub3(pos + 3 * tree_order[q], c->center, d);
-      c->moments.mass += p->m;
-      add_line(&c->moments, p->m, d, p->v);
-      radius2 = fmax(radius2, dot3(d, d));
-      speed2 = fmax(speed2, dot3(p->v, p->v));
-      if (leaf) leaf_of[tree_order[q]] = ci;
-    }
-    c->radius = sqrt(radius2);
-    c->max_speed = sqrt(speed2);
-    c->list_speed = (1 + params.list_speed_margin) * c->max_speed;
-  }
+  summarize_cell(0, pos);
 
 #pragma omp parallel for schedule(static)
   for (int q = 0; q < N; ++q) {
@@ -332,11 +379,10 @@ static inline bool bh_accepts(const Cell *c, const double *y, double dt) {
   return R * R < theta2 * dist2(y, c->center);
 }
 
-static void multipole_to_point(const double *y, const double *w, const Cell *c, double dt,
-                               Force *f) {
+static inline void add_point_moments(const double *y, const double *w, const Cell *c,
+                                     const double *D, const double *S, const double *dD, Force *f) {
   const double M = c->moments.mass;
-  double D[3], S[9], dD[3], dS[9], L[4] = {}, r[3], u[3];
-  moments_at(&c->moments, dt, D, S, dD, dS);
+  double L[4] = {}, r[3], u[3];
   multipole_to_local(L, y, c->center, M, D, S, 1);
   add_scaled3(f->acc, 1, L + 1);
   f->pot -= L[0];
@@ -347,6 +393,13 @@ static void multipole_to_point(const double *y, const double *w, const Cell *c, 
   const double inv_r2 = 1 / (dot3(r, r) + eps2), m_r3 = M * inv_r2 * sqrt(inv_r2);
   const double rv3 = 3 * dot3(r, u) * inv_r2;
   for (int k = 0; k < 3; ++k) f->jerk[k] += m_r3 * (u[k] - rv3 * r[k]);
+}
+
+static void multipole_to_point(const double *y, const double *w, const Cell *c, double dt,
+                               Force *f) {
+  double D[3], S[9], dD[3], dS[9];
+  moments_at(&c->moments, dt, D, S, dD, dS);
+  add_point_moments(y, w, c, D, S, dD, f);
 }
 
 static double window_radius(const Cell *c) {
@@ -429,6 +482,54 @@ static void bh_walk(const double *y, const double *w, int c, double dt, Force *f
     } else {
       for (int k = 0; k < 8; ++k)
         if (cell->child[k] >= 0) stack[top++] = cell->child[k];
+    }
+  }
+}
+
+static void bh_walk_leaf(const Cell *leaf, const int *ids, double dt, Force *out) {
+  const int *slots = bh_slots + leaf->first;
+  const double *first = particles[ids[slots[0]]].x;
+  double lo[3], hi[3];
+  memcpy(lo, first, sizeof lo);
+  memcpy(hi, first, sizeof hi);
+  for (int a = 1; a < leaf->n_active; ++a) {
+    const double *x = particles[ids[slots[a]]].x;
+    for (int k = 0; k < 3; ++k) {
+      lo[k] = fmin(lo[k], x[k]);
+      hi[k] = fmax(hi[k], x[k]);
+    }
+  }
+  const double span = fmax(hi[0] - lo[0], fmax(hi[1] - lo[1], hi[2] - lo[2]));
+  if (leaf->n_active == 1 || span > 2 * leaf->half_size) {
+    for (int a = 0; a < leaf->n_active; ++a) {
+      const Particle *p = &particles[ids[slots[a]]];
+      bh_walk(p->x, p->v, 0, dt, &out[slots[a]]);
+    }
+    return;
+  }
+
+  int stack[512], top = 0;
+  stack[top++] = 0;
+  while (top) {
+    const Cell *c = &cells[stack[--top]];
+    const bool disjoint = c->first + c->count <= leaf->first || leaf->first + leaf->count <= c->first;
+    double nearest[3];
+    for (int k = 0; k < 3; ++k) nearest[k] = fmax(lo[k], fmin(hi[k], c->center[k]));
+    if (disjoint && bh_accepts(c, nearest, dt)) {
+      double D[3], S[9], dD[3], dS[9];
+      moments_at(&c->moments, dt, D, S, dD, dS);
+      for (int a = 0; a < leaf->n_active; ++a) {
+        const Particle *p = &particles[ids[slots[a]]];
+        add_point_moments(p->x, p->v, c, D, S, dD, &out[slots[a]]);
+      }
+    } else if (is_leaf(c)) {
+      for (int a = 0; a < leaf->n_active; ++a) {
+        const Particle *p = &particles[ids[slots[a]]];
+        sum_lines(p->x, p->v, c->first, c->first + c->count, dt, &out[slots[a]]);
+      }
+    } else {
+      for (int k = 0; k < 8; ++k)
+        if (c->child[k] >= 0) stack[top++] = c->child[k];
     }
   }
 }
@@ -627,6 +728,25 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
   }
   const double dt = t - t_build;
   const int n_threads = omp_get_max_threads();
+  if (params.method == BH && n >= 4 * n_threads) {
+    int n_leaves = 0;
+    for (int j = 0; j < n; ++j) {
+      const int ci = leaf_of[ids[j]];
+      Cell *leaf = &cells[ci];
+      if (!leaf->n_active) bh_leaves[n_leaves++] = ci;
+      // Each leaf owns a disjoint slice large enough for all its active targets.
+      bh_slots[leaf->first + leaf->n_active++] = j;
+      out[j] = (Force){};
+    }
+#pragma omp parallel for schedule(dynamic, 1 + n_leaves / (256 * n_threads))
+    for (int q = 0; q < n_leaves; ++q) {
+      Cell *leaf = &cells[bh_leaves[q]];
+      bh_walk_leaf(leaf, ids, dt, out);
+      leaf->n_active = 0;
+    }
+    for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
+    return;
+  }
   const bool use_fmm = params.method == FMM && fabs(dt) <= params.rebuild_interval;
   n_items = 0;
   for (int j = 0; j < n; ++j) {
