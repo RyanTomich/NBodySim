@@ -28,6 +28,17 @@ class FigureTests(unittest.TestCase):
             writer.writeheader()
             writer.writerows(self.rows)
 
+    def test_distribution_runtime_uses_whole_simulation(self):
+        path = self.run / "summary.tsv"
+        path.write_text(
+            "input\tbodies\tsolver\tthreads\tsteps\tmean_ms_per_step\t"
+            "speedup_vs_n2_same_threads\tposition_rms_vs_n2\tvelocity_rms_vs_n2\tstatus\n"
+            "pbbs_cube/n256.txt\t256\tn2\t1\t128\t0.25\t1\t0\t0\tok\n"
+        )
+        name, _, rows = prepare_figures([path])[0]
+        self.assertEqual(name, "distribution-suite-runtime")
+        self.assertEqual(rows[0]["mean_total_ms"], 32)
+
     def test_phase_shares_preserve_total_and_group_overhead(self):
         shares = read_shares(self.path).shares[(100, 1)]
         self.assertAlmostEqual(sum(shares), 100)

@@ -115,7 +115,7 @@ build/tests: $(TEST_SOURCES) $(HEADERS) Makefile | build
 build:
 	mkdir -p $@
 
-test: all
+test: all build/nbody_force
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py
 	python3 tests/test_figures.py
@@ -144,3 +144,27 @@ print-config:
 
 clean:
 	rm -rf build
+
+# Optional force comparison against locally built upstream libraries.
+REBOUND_DIR ?= third_party/rebound
+EXAFMM_DIR ?= third_party/exafmm-t
+EXAFMM_CPPFLAGS ?=
+ifeq ($(shell uname -s),Darwin)
+EXAFMM_LIBS ?= -lfftw3 -framework Accelerate
+else
+EXAFMM_LIBS ?= -lfftw3 -llapack -lblas
+endif
+
+.PHONY: external-force-benchmark
+external-force-benchmark: build/distribution_bench build/nbody_force build/rebound_force build/exafmm_force
+
+build/nbody_force: bench/comparison/nbody_force.c bench/comparison/force_io.h $(SIM_SOURCES) src/nbody.h Makefile | build
+	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) -Isrc $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+
+build/rebound_force: bench/comparison/rebound_force.c bench/comparison/force_io.h $(REBOUND_DIR)/librebound.so Makefile | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -isystem $(REBOUND_DIR)/src $< \
+	    $(abspath $(REBOUND_DIR)/librebound.so) $(LDLIBS) $(OPENMP_LIBS) -o $@
+
+build/exafmm_force: bench/comparison/exafmm_force.cpp bench/comparison/force_io.h Makefile | build
+	$(CXX) $(CPPFLAGS) $(EXAFMM_CPPFLAGS) -O3 -std=c++17 $(OPENMP_FLAGS) -isystem $(EXAFMM_DIR)/include \
+	    $< $(EXAFMM_LIBS) $(OPENMP_LIBS) -o $@

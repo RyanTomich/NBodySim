@@ -79,3 +79,73 @@ Before copying, the script checks body counts, finite state values, positive
 masses, and unique positions. It preserves the source bytes and refuses to
 overwrite a locally modified input. Git tracks the catalog and ignores other
 directories under `inputs/`, including `generated/` and `rebuilt/`.
+
+## Compare with REBOUND and ExaFMM-t
+
+`bench/compare_external.py` uses the same saved positions and masses for
+NBodySim and [REBOUND](https://github.com/hannorein/rebound) direct and
+Barnes–Hut gravity, and for NBodySim FMM and
+[ExaFMM-t](https://github.com/exafmm/exafmm-t) Laplace FMM. It measures a force
+evaluation from a fresh tree. Direct gravity and Barnes–Hut use the same
+Plummer softening in NBodySim and REBOUND, with `--eps 0.002` by default.
+The FMM pair uses unsoftened gravity to match ExaFMM-t's Laplace kernel.
+Use `--eps 0` to run all comparisons unsoftened. The timed
+region includes tree and interaction-list setup. ExaFMM invariant matrix
+precomputation, input parsing, and output are outside the timed region.
+NBodySim also computes jerk and potential in this pass.
+
+Use local source checkouts, an OpenMP build of REBOUND exposing
+`reb_simulation_update_acceleration`, FFTW3, and BLAS/LAPACK. For example,
+on x86 Linux with GCC and system FFTW3 and BLAS/LAPACK development packages:
+
+```sh
+make -C /path/to/rebound OPENMP=1
+make -B external-force-benchmark \
+  REBOUND_DIR=/path/to/rebound EXAFMM_DIR=/path/to/exafmm-t \
+  EXAFMM_CPPFLAGS=-msse3
+python3 bench/compare_external.py gen-scenario/inputs/pbbs_cube/n4096.txt \
+  --rebound-dir /path/to/rebound --exafmm-dir /path/to/exafmm-t \
+  --threads 4 --samples 5 --theta 0.3 --order 6
+```
+
+On Apple Silicon, build REBOUND with Clang's libomp flags. ExaFMM-t uses
+x86 SSE intrinsics, so use a local SSE2NEON checkout and the repository's
+compatibility header. Link FFTW3 and Accelerate. For Homebrew libomp and FFTW3:
+
+```sh
+make -C /path/to/rebound OPENMP=1 \
+  OPT='-O3 -Xclang -fopenmp -isystem /opt/homebrew/opt/libomp/include' \
+  LIB='-L/opt/homebrew/opt/libomp/lib -lomp'
+make -B external-force-benchmark \
+  REBOUND_DIR=/path/to/rebound EXAFMM_DIR=/path/to/exafmm-t \
+  EXAFMM_CPPFLAGS='-I/opt/homebrew/opt/fftw/include -Ibench/comparison/arm-sse -isystem /path/to/sse2neon -include sse2neon.h -D__SSE__=1' \
+  EXAFMM_LIBS='-L/opt/homebrew/opt/fftw/lib -lfftw3 -framework Accelerate'
+```
+
+Each run saves the binaries, sampled timings, acceleration arrays, and a
+summary with the softening length and relative L2 acceleration error
+against NBodySim direct gravity at the same softening.
+Compare runtimes alongside errors. A shared Barnes–Hut theta can yield
+different accuracy across implementations, and ExaFMM's order is independently
+configurable. Start with smaller inputs when including the quadratic direct
+reference.
+
+For total runtime over complete trajectories, add `--steps` and `--dt`:
+
+```sh
+python3 bench/compare_external.py gen-scenario/inputs/pbbs_cube/n4096.txt \
+  --steps 256 --dt 0.00025 --threads 4 --samples 3 \
+  --rebound-dir /path/to/rebound --exafmm-dir /path/to/exafmm-t
+python3 figures/plot.py results/external-trajectory-RUN_ID/summary.csv
+```
+
+REBOUND runs its native drift–kick–drift leapfrog. The ExaFMM-t adapter
+uses kick–drift–kick leapfrog with ExaFMM-t's upstream force code at every
+kick evaluation. NBodySim exercises its normal fixed-step integrator and
+tree reuse. The elapsed times cover the complete integration call, including
+initial force setup where applicable, all tree work, and ExaFMM-t's one-time
+matrix precomputation. File I/O for the saved input and final state is
+outside timing. The report compares final position and velocity RMS
+differences to NBodySim direct at the matching softening. Both integration ordering and force
+approximation can contribute to differences. If particles leave REBOUND's
+default tree box during a longer trajectory, supply `--rebound-box-size`.

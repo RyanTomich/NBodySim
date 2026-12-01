@@ -3,7 +3,7 @@
 
 Usage: python3 figures/plot.py DATA [DATA ...] [--baseline RUN]
 DATA may be a phase-summary.csv, comparison.csv, solver-sweep.csv, parallel-sweep.csv,
-timing-summary.csv, a distribution-suite summary.tsv, its run
+timing-summary.csv, an external-force summary.csv, a distribution-suite summary.tsv, its run
 folder, or a parent containing ordinary timing runs. Outputs are fixed-name 600-dpi PNGs
 saved beside this script; each run replaces the previous figure of that type.
 Parallel sweeps also export the plotted data to parallel-sweep.csv.
@@ -723,14 +723,16 @@ def load_distribution_suite(path):
     with path.open(newline="", encoding="utf-8") as source:
         for row in csv.DictReader(source, delimiter="\t"):
             row["family"] = Path(row["input"]).parent.name
-            for name in ("bodies", "threads"):
+            for name in ("bodies", "threads", "steps"):
                 row[name] = int(row[name])
             for name in fields:
                 row[name] = float(row[name])
-            if (row["status"] != "ok"
+            if (row["status"] != "ok" or row["steps"] < 1
                     or any(not math.isfinite(row[name]) or row[name] < 0 for name in fields)
                     or row["mean_ms_per_step"] == 0 or row["speedup_vs_n2_same_threads"] == 0):
                 raise ValueError("Invalid distribution-suite result in {}".format(path))
+            # The summary divides each whole-call sample by a common step count.
+            row["mean_total_ms"] = row["mean_ms_per_step"] * row["steps"]
             rows.append(row)
     if not rows:
         raise ValueError("Empty distribution suite: {}".format(path))
@@ -738,6 +740,10 @@ def load_distribution_suite(path):
 
 
 def draw_distribution_runtime(plt, rows):
+    steps = {row["steps"] for row in rows}
+    if len(steps) != 1:
+        raise ValueError("Whole-run comparisons require a shared step count")
+    step_count = next(iter(steps))
     threads = sorted({row["threads"] for row in rows})
     fig, axes = plt.subplots(1, len(threads), figsize=(7.2, 3.3), sharey=True,
                              squeeze=False, layout="constrained")
@@ -746,7 +752,7 @@ def draw_distribution_runtime(plt, rows):
             groups = {}
             for row in rows:
                 if row["solver"] == solver and row["threads"] == count:
-                    groups.setdefault(row["bodies"], []).append(row["mean_ms_per_step"])
+                    groups.setdefault(row["bodies"], []).append(row["mean_total_ms"])
             for size, times in groups.items():
                 ax.scatter([size] * len(times), times, color=color, marker=marker,
                            s=10, alpha=0.23, linewidths=0)
@@ -756,7 +762,9 @@ def draw_distribution_runtime(plt, rows):
         ax.set(xscale="log", yscale="log", xlabel="Bodies",
                title="{} thread{}".format(count, "" if count == 1 else "s"))
         ax.grid(axis="y", which="major", alpha=0.2)
-    axes[0, 0].set_ylabel("Runtime (ms per step)")
+    fig.suptitle("Whole-simulation runtime · {:,} step{}".format(
+        step_count, "" if step_count == 1 else "s"))
+    axes[0, 0].set_ylabel("Total runtime per run (ms)")
     axes[0, -1].legend(frameon=False)
     return fig
 
@@ -814,6 +822,79 @@ def draw_distribution_accuracy(plt, rows):
     return fig
 
 
+def load_external_force(path, trajectory=False):
+    methods = ("direct", "barnes-hut", "fmm")
+    error = "position_rms_vs_nbody_direct" if trajectory else "relative_l2_vs_nbody_direct"
+    columns = ("mean_seconds", "stddev_seconds", error)
+    groups = {}
+    with path.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            group = (Path(row["input"]), int(row["bodies"]), int(row["threads"]))
+            key = (row["method"], row["implementation"])
+            values = tuple(float(row[name]) for name in columns)
+            points = groups.setdefault(group, {})
+            if key in points or values[0] <= 0 or any(not math.isfinite(v) or v < 0 for v in values):
+                raise ValueError("Invalid or duplicated external force result in {}".format(path))
+            points[key] = values
+    expected = {(method, "nbody") for method in methods} | {
+        ("direct", "rebound"), ("barnes-hut", "rebound"), ("fmm", "exafmm"),
+    }
+    if not groups or any(points.keys() != expected for points in groups.values()):
+        raise ValueError("Expected all six external force benchmark configurations in {}".format(path))
+    return groups
+
+
+def draw_external_trajectory(plt, data):
+    groups, steps, eps = data
+    return draw_external_force(plt, groups, steps, eps)
+
+
+def draw_external_force(plt, groups, steps=0, eps=0):
+    methods = (("direct", "Direct", "rebound"), ("barnes-hut", "Barnes–Hut", "rebound"),
+               ("fmm", "FMM", "exafmm"))
+    styles = {
+        "nbody": ("NBodySim", "#0072B2", "o"),
+        "rebound": ("REBOUND", "#D55E00", "s"),
+        "exafmm": ("ExaFMM-t", "#009E73", "^"),
+    }
+    fig, axes = plt.subplots(len(groups), 2, figsize=(7.6, 2.25 * len(groups) + 0.65),
+                             squeeze=False, layout="constrained")
+    scale = 1 if steps else 1000
+    if steps:
+        title = f"Whole-trajectory comparison · {steps:,} leapfrog steps"
+        if eps:
+            title += f"\nDirect and Barnes–Hut ε = {eps:g} · FMM ε = 0"
+        fig.suptitle(title)
+    for (path, count, threads), (runtime, accuracy) in zip(groups, axes):
+        for i, (method, _, external) in enumerate(methods):
+            for offset, implementation in ((-0.17, "nbody"), (0.17, external)):
+                _, color, marker = styles[implementation]
+                mean, sd, error = groups[path, count, threads][method, implementation]
+                runtime.barh(i + offset, mean * scale, height=0.28, color=color,
+                             xerr=sd * scale, error_kw={"lw": 0.7, "capsize": 2})
+                if (steps or method != "direct") and error > 0:
+                    accuracy.scatter(error, i + offset, color=color, marker=marker, s=27)
+        runtime.set_title("{} · {:,} bodies · {} thread{}".format(
+            path.parent.name.replace("_", " "), count, threads, "" if threads == 1 else "s"),
+            loc="left")
+        runtime_label = "Total trajectory time (s)" if steps else "Time per force evaluation (ms)"
+        accuracy_label = "Final-position RMS vs. NBodySim direct" if steps else "Relative L2 acceleration error"
+        runtime.set(xlabel=runtime_label, xlim=(0, None))
+        accuracy.set(xlabel=accuracy_label, xscale="log")
+        for ax in (runtime, accuracy):
+            ax.set_ylim(2.55, -0.55)
+            ax.set_yticks(range(3), [label for _, label, _ in methods] if ax is runtime else [])
+            ax.grid(axis="x", which="major", alpha=0.24)
+            ax.set_axisbelow(True)
+        if not steps:
+            accuracy.text(0.5, 0, "Direct gravity reference", color="#666666", ha="center",
+                          va="center", transform=accuracy.get_yaxis_transform(), fontsize=8)
+    handles = [plt.Line2D([], [], linestyle="none", marker=marker, color=color, label=label)
+               for label, color, marker in styles.values()]
+    fig.legend(handles=handles, loc="outside lower center", ncol=3, frameon=False)
+    return fig
+
+
 def prepare_figures(paths, baseline=None, state_pairs=None):
     """Validate all data and output names before writing any figures.
 
@@ -843,7 +924,18 @@ def prepare_figures(paths, baseline=None, state_pairs=None):
                 kind = "timing-summary.csv"
             else:
                 kind = "timing-parent"
-        if kind == "summary.tsv":
+        if kind == "summary.csv":
+            settings_path = directory / "settings.json"
+            settings = json.loads(settings_path.read_text()) if settings_path.is_file() else {}
+            steps = settings.get("steps", 0)
+            if steps:
+                jobs.append(("external-trajectory-comparison", draw_external_trajectory,
+                             (load_external_force(directory / kind, trajectory=True),
+                              steps, settings.get("direct_barnes_hut_eps", 0))))
+            else:
+                jobs.append(("external-force-comparison", draw_external_force,
+                             load_external_force(directory / kind)))
+        elif kind == "summary.tsv":
             rows = load_distribution_suite(directory / kind)
             jobs.extend((
                 ("distribution-suite-runtime", draw_distribution_runtime, rows),

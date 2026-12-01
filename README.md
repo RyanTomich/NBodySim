@@ -26,6 +26,9 @@ softening length (`EPS=0.002` by default). See
 `./build/simulate spiral_merger/n4096` from the repository root to produce
 snapshots and error diagnostics in `output/spiral_merger/n4096/`.
 
+For force-evaluation comparisons with REBOUND and ExaFMM-t, see the
+[external benchmark setup](gen-scenario/README.md#compare-with-rebound-and-exafmm-t).
+
 The sections below document historical C17 tools that require a checkout containing `legacy/`.
 
 ## Run a simulation

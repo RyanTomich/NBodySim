@@ -23,6 +23,60 @@ class DistributionSuiteTests(unittest.TestCase):
         self.assertEqual(len(expected), 98)
         self.assertCountEqual(listed.splitlines(), expected)
 
+    def test_unsoftened_force_with_distinct_particles(self):
+        binary = ROOT / "build/nbody_force"
+        with tempfile.TemporaryDirectory() as workdir:
+            input_path = Path(workdir) / "input.txt"
+            input_path.write_text("2\n2 0 0 0 0 0 0 0 0 0\n4 2 0 0 0 0 0 0 0 0\n")
+            output = Path(workdir) / "force.csv"
+            for method in ("direct", "barnes-hut", "fmm"):
+                with self.subTest(method=method):
+                    subprocess.run(
+                        [binary, input_path, output, method, "0"],
+                        check=True, capture_output=True,
+                        env={**os.environ, "OMP_NUM_THREADS": "1"},
+                    )
+                    with output.open() as stream:
+                        self.assertEqual([list(map(float, row)) for row in csv.reader(stream)],
+                                         [[1, 0, 0], [-0.5, 0, 0]])
+
+    def test_softened_force(self):
+        binary = ROOT / "build/nbody_force"
+        with tempfile.TemporaryDirectory() as workdir:
+            input_path = Path(workdir) / "input.txt"
+            input_path.write_text("2\n2 0 0 0 0 0 0 0 0 0\n4 2 0 0 0 0 0 0 0 0\n")
+            output = Path(workdir) / "force.csv"
+            for method in ("direct", "barnes-hut"):
+                with self.subTest(method=method):
+                    subprocess.run(
+                        [binary, input_path, output, method, "0", "0.5"],
+                        check=True, capture_output=True,
+                        env={**os.environ, "OMP_NUM_THREADS": "1"},
+                    )
+                    with output.open() as stream:
+                        left, right = [list(map(float, row)) for row in csv.reader(stream)]
+                    self.assertAlmostEqual(left[0], 8 / (4 + 0.25) ** 1.5, delta=1e-14)
+                    self.assertAlmostEqual(right[0], -4 / (4 + 0.25) ** 1.5, delta=1e-14)
+                    self.assertEqual(left[1:] + right[1:], [0, 0, 0, 0])
+
+    def test_unsoftened_tree_trajectories_exclude_self(self):
+        source = ROOT / "tests/data/two_body.txt"
+        with tempfile.TemporaryDirectory() as workdir:
+            output = Path(workdir) / "final.txt"
+            states = []
+            for method in ("n2", "barnes-hut", "fmm"):
+                flags = ["0.3"] if method == "barnes-hut" else []
+                subprocess.run(
+                    [BINARY, source, "0.001", "8", "2", "0", "timing", output,
+                     method, "0", *flags],
+                    env={**os.environ, "OMP_NUM_THREADS": "1"},
+                    capture_output=True, check=True,
+                )
+                states.append([float(value) for value in output.read_text().split()])
+            for actual in states[1:]:
+                for value, expected in zip(actual, states[0]):
+                    self.assertAlmostEqual(value, expected, delta=1e-12)
+
     def test_source_solvers_on_saved_input(self):
         source = INPUTS / "pbbs_cube/n256.txt"
         with tempfile.TemporaryDirectory() as workdir:
