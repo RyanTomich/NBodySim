@@ -15,24 +15,26 @@ static Params scenario(const char *name) {
 static void reference(const char *name) {
   Params p = scenario(name);
   p.method = DIRECT;
-  p.step_fraction = 0.003;
+  p.step_accuracy = 0.0005;
   p.name = "ref";
+  run(p);
+  p.perturbation = 1e-5;
+  p.name = "ref_perturbed";
   run(p);
 }
 
 static void compare(const char *name) {
-  const double step_fractions[3] = {0.01, 0.03, 0.1};
-  const int steps_per_unit[3] = {32, 64, 128};
+  const double step_accuracies[3] = {0.01, 0.02, 0.04};
+  const int steps_per_unit[3] = {128, 256, 512};
   char run_name[64];
   for (Method method = BH; method <= FMM; ++method) {
     Params p = scenario(name);
     p.method = method;
     p.name = run_name;
     for (int i = 0; i < 3; ++i) {
+      p.step_accuracy = step_accuracies[i];
       p.mode = PER_PARTICLE;
-      p.step_fraction = step_fractions[i];
-      snprintf(run_name, sizeof run_name, "%s_individual_%g", METHOD_NAME[method],
-               step_fractions[i]);
+      snprintf(run_name, sizeof run_name, "%s_indiv_%g", METHOD_NAME[method], step_accuracies[i]);
       run(p);
     }
     for (int i = 0; i < 3; ++i) {
@@ -44,9 +46,10 @@ static void compare(const char *name) {
   }
 }
 
-[[maybe_unused]] static void single(const char *name) {
+[[maybe_unused]] static void controlled(const char *name) {
   Params p = scenario(name);
-  p.name = "bh_indiv_0.03";
+  p.online_target = 0.5;
+  p.name = "bh_online";
   run(p);
 }
 

@@ -19,7 +19,9 @@ typedef struct {
   Method method;
   StepMode mode;
   double eps;
-  double step_fraction;
+  double step_accuracy;
+  double perturbation;
+  double online_target;
   double t_end;
   double dt_output;
   double dt_global;
@@ -36,7 +38,7 @@ typedef struct {
 typedef struct {
   double m, x[3], v[3];
   double x_time;
-  double acc[3][3], t_acc[3];
+  double acc[3], jerk[3], snap[3], t_acc;
   double pot;
   double natural_step;
   long long step_ticks;
@@ -45,13 +47,8 @@ typedef struct {
 } Particle;
 
 typedef struct {
-  double acc[3], pot;
+  double acc[3], jerk[3], pot;
 } Force;
-
-typedef struct {
-  double dv[3], dx[3];
-  double noise;
-} StepError;
 
 extern Params params;
 extern int N;
@@ -70,9 +67,8 @@ void exact_forces(int n, const int *ids, double t, Force *out);
 
 void online_init(const Force *exact);
 void online_free(void);
-void record_step_error(int i, const StepError *e);
-double probe_force_error(const Force *exact, const Force *method, double dt);
-double online_end_of_interval(double t, const Force *exact, const Force *method, FILE *groups_file);
+void record_step_error(int i, const double *dx, const double *dv);
+double online_end_of_interval(double t, FILE *groups_file);
 void write_groups_header(FILE *groups_file);
 
 static inline double dot3(const double *a, const double *b) {

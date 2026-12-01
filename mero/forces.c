@@ -1,6 +1,7 @@
 #include "nbody.h"
 
 constexpr int N_LOCAL = 40;
+constexpr int N_LOCAL_RATE = 13;
 
 long long n_rebuilds;
 
@@ -29,7 +30,7 @@ typedef struct {
 typedef struct {
   IntList m2l;
   IntList p2p;
-  double local[N_LOCAL];
+  double local[N_LOCAL], local_rate[N_LOCAL_RATE];
   int n_users;
 } FmmCell;
 
@@ -219,30 +220,47 @@ void update_tree_after_kicks(const int *kicked, int n, double t) {
   }
 }
 
-static void sum_lines(const double *y, int q_begin, int q_end, double dt, Force *f) {
+static void sum_lines(const double *y, const double *w, int q_begin, int q_end, double dt,
+                      Force *f) {
   const double e2 = eps2;
-  double ax = 0, ay = 0, az = 0, pot = 0;
-#pragma omp simd reduction(+ : ax, ay, az, pot)
+  double ax = 0, ay = 0, az = 0, jx = 0, jy = 0, jz = 0, pot = 0;
+#pragma omp simd reduction(+ : ax, ay, az, jx, jy, jz, pot)
   for (int q = q_begin; q < q_end; ++q) {
     const double dx = line_x[3 * q] + line_v[3 * q] * dt - y[0];
     const double dy = line_x[3 * q + 1] + line_v[3 * q + 1] * dt - y[1];
     const double dz = line_x[3 * q + 2] + line_v[3 * q + 2] * dt - y[2];
-    const double inv_r = 1 / sqrt(dx * dx + dy * dy + dz * dz + e2);
-    const double m_r = line_m[q] * inv_r, m_r3 = m_r * inv_r * inv_r;
+    const double ux = line_v[3 * q] - w[0], uy = line_v[3 * q + 1] - w[1],
+                 uz = line_v[3 * q + 2] - w[2];
+    const double inv_r2 = 1 / (dx * dx + dy * dy + dz * dz + e2), inv_r = sqrt(inv_r2);
+    const double m_r = line_m[q] * inv_r, m_r3 = m_r * inv_r2;
+    const double rv3 = 3 * (dx * ux + dy * uy + dz * uz) * inv_r2;
     ax += m_r3 * dx;
     ay += m_r3 * dy;
     az += m_r3 * dz;
+    jx += m_r3 * (ux - rv3 * dx);
+    jy += m_r3 * (uy - rv3 * dy);
+    jz += m_r3 * (uz - rv3 * dz);
     pot -= m_r;
   }
   f->acc[0] += ax;
   f->acc[1] += ay;
   f->acc[2] += az;
+  f->jerk[0] += jx;
+  f->jerk[1] += jy;
+  f->jerk[2] += jz;
   f->pot += pot;
 }
 
-static inline void moments_at(const Moments *mo, double dt, double *D, double *S) {
-  for (int k = 0; k < 3; ++k) D[k] = mo->D[0][k] + dt * mo->D[1][k];
-  for (int k = 0; k < 9; ++k) S[k] = mo->S[0][k] + dt * (mo->S[1][k] + dt * mo->S[2][k]);
+static inline void moments_at(const Moments *mo, double dt, double *D, double *S, double *dD,
+                              double *dS) {
+  for (int k = 0; k < 3; ++k) {
+    D[k] = mo->D[0][k] + dt * mo->D[1][k];
+    dD[k] = mo->D[1][k];
+  }
+  for (int k = 0; k < 9; ++k) {
+    S[k] = mo->S[0][k] + dt * (mo->S[1][k] + dt * mo->S[2][k]);
+    dS[k] = mo->S[1][k] + 2 * dt * mo->S[2][k];
+  }
 }
 
 static void multipole_to_local(double *L, const double *center_a, const double *center_b, double M,
@@ -261,6 +279,7 @@ static void multipole_to_local(double *L, const double *center_a, const double *
     for (int j = 0; j < 3; ++j) {
       L[4 + 3 * i + j] += M * (3 * R[i] * R[j] * g5 - (i == j) * g3) + 15 * R[i] * R[j] * RD * g7 -
                           3 * ((i == j) * RD + R[i] * D[j] + D[i] * R[j]) * g5;
+      if (order < 3) continue;
       for (int k = 0; k < 3; ++k)
         L[13 + 9 * i + 3 * j + k] +=
             M * (-15 * R[i] * R[j] * R[k] * g7 +
@@ -269,14 +288,22 @@ static void multipole_to_local(double *L, const double *center_a, const double *
   }
 }
 
-static void evaluate_local(const double *L, const double *r, Force *f) {
-  double L2r[3] = {}, L3rr[3] = {};
+static void evaluate_local(const double *L, const double *dL, const double *r, const double *w,
+                           Force *f) {
+  double L2r[3] = {}, L3rr[3] = {}, dL2r[3] = {}, gradient_w[3] = {};
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j) {
+      double L3r = 0;
+      for (int k = 0; k < 3; ++k) L3r += L[13 + 9 * i + 3 * j + k] * r[k];
       L2r[i] += L[4 + 3 * i + j] * r[j];
-      for (int k = 0; k < 3; ++k) L3rr[i] += L[13 + 9 * i + 3 * j + k] * r[j] * r[k];
+      dL2r[i] += dL[4 + 3 * i + j] * r[j];
+      L3rr[i] += L3r * r[j];
+      gradient_w[i] += (L[4 + 3 * i + j] + L3r) * w[j];
     }
-  for (int i = 0; i < 3; ++i) f->acc[i] += L[1 + i] + L2r[i] + 0.5 * L3rr[i];
+  for (int i = 0; i < 3; ++i) {
+    f->acc[i] += L[1 + i] + L2r[i] + 0.5 * L3rr[i];
+    f->jerk[i] += dL[1 + i] + dL2r[i] + gradient_w[i];
+  }
   f->pot -= L[0] + dot3(r, L + 1) + 0.5 * dot3(r, L2r) + dot3(r, L3rr) / 6;
 }
 
@@ -285,12 +312,21 @@ static inline bool bh_accepts(const Cell *c, const double *y, double dt) {
   return R * R < theta2 * dist2(y, c->center);
 }
 
-static void multipole_to_point(const double *y, const Cell *c, double dt, Force *f) {
-  double D[3], S[9], L[4] = {};
-  moments_at(&c->moments, dt, D, S);
-  multipole_to_local(L, y, c->center, c->moments.mass, D, S, 1);
+static void multipole_to_point(const double *y, const double *w, const Cell *c, double dt,
+                               Force *f) {
+  const double M = c->moments.mass;
+  double D[3], S[9], dD[3], dS[9], L[4] = {}, r[3], u[3];
+  moments_at(&c->moments, dt, D, S, dD, dS);
+  multipole_to_local(L, y, c->center, M, D, S, 1);
   add_scaled3(f->acc, 1, L + 1);
   f->pot -= L[0];
+  for (int k = 0; k < 3; ++k) {
+    r[k] = c->center[k] + D[k] / M - y[k];
+    u[k] = dD[k] / M - w[k];
+  }
+  const double inv_r2 = 1 / (dot3(r, r) + eps2), m_r3 = M * inv_r2 * sqrt(inv_r2);
+  const double rv3 = 3 * dot3(r, u) * inv_r2;
+  for (int k = 0; k < 3; ++k) f->jerk[k] += m_r3 * (u[k] - rv3 * r[k]);
 }
 
 static double window_radius(const Cell *c) {
@@ -350,24 +386,26 @@ static void prepare_local_expansions(int n, const int *ids, double dt) {
     FmmCell *a = &fmm_cells[used_cells.item[q]];
     if (a->n_users < params.fmm_min_share) continue;
     memset(a->local, 0, sizeof a->local);
+    memset(a->local_rate, 0, sizeof a->local_rate);
     for (int k = 0; k < a->m2l.n; ++k) {
       const Cell *b = &cells[a->m2l.item[k]];
-      double D[3], S[9];
-      moments_at(&b->moments, dt, D, S);
+      double D[3], S[9], dD[3], dS[9];
+      moments_at(&b->moments, dt, D, S, dD, dS);
       multipole_to_local(a->local, center, b->center, b->moments.mass, D, S, 3);
+      multipole_to_local(a->local_rate, center, b->center, 0, dD, dS, 2);
     }
   }
 }
 
-static void bh_walk(const double *y, int c, double dt, Force *f) {
+static void bh_walk(const double *y, const double *w, int c, double dt, Force *f) {
   int stack[512], top = 0;
   stack[top++] = c;
   while (top) {
     const Cell *cell = &cells[stack[--top]];
     if (bh_accepts(cell, y, dt)) {
-      multipole_to_point(y, cell, dt, f);
+      multipole_to_point(y, w, cell, dt, f);
     } else if (is_leaf(cell)) {
-      sum_lines(y, cell->first, cell->first + cell->count, dt, f);
+      sum_lines(y, w, cell->first, cell->first + cell->count, dt, f);
     } else {
       for (int k = 0; k < 8; ++k)
         if (cell->child[k] >= 0) stack[top++] = cell->child[k];
@@ -375,24 +413,24 @@ static void bh_walk(const double *y, int c, double dt, Force *f) {
   }
 }
 
-static void fmm_sum(const double *y, int leaf, double dt, Force *f) {
+static void fmm_sum(const double *y, const double *w, int leaf, double dt, Force *f) {
   for (int c = leaf; c >= 0; c = cells[c].parent) {
     const FmmCell *fc = &fmm_cells[c];
     if (fc->n_users >= params.fmm_min_share) {
       double r[3];
       sub3(y, cells[c].center, r);
-      evaluate_local(fc->local, r, f);
+      evaluate_local(fc->local, fc->local_rate, r, w, f);
     } else {
-      for (int k = 0; k < fc->m2l.n; ++k) multipole_to_point(y, &cells[fc->m2l.item[k]], dt, f);
+      for (int k = 0; k < fc->m2l.n; ++k) multipole_to_point(y, w, &cells[fc->m2l.item[k]], dt, f);
     }
   }
   const IntList *near = &fmm_cells[leaf].p2p;
   for (int k = 0; k < near->n; ++k) {
     const Cell *b = &cells[near->item[k]];
     if (near->item[k] != leaf && bh_accepts(b, y, dt))
-      multipole_to_point(y, b, dt, f);
+      multipole_to_point(y, w, b, dt, f);
     else
-      sum_lines(y, b->first, b->first + b->count, dt, f);
+      sum_lines(y, w, b->first, b->first + b->count, dt, f);
   }
 }
 
@@ -437,17 +475,19 @@ void compute_forces(int n, const int *ids, double t, Force *out) {
     const int i = ids[items[w].j];
     const Cell *c = &cells[items[w].c];
     Force f = {};
+    const double *y = particles[i].x, *v = particles[i].v;
     if (use_fmm)
-      fmm_sum(particles[i].x, leaf_of[i], dt, &f);
+      fmm_sum(y, v, leaf_of[i], dt, &f);
     else if (params.method == DIRECT)
-      sum_lines(particles[i].x, c->first, c->first + c->count, dt, &f);
+      sum_lines(y, v, c->first, c->first + c->count, dt, &f);
     else
-      bh_walk(particles[i].x, items[w].c, dt, &f);
+      bh_walk(y, v, items[w].c, dt, &f);
     partial[w] = f;
   }
   memset(out, 0, sizeof(Force) * n);
   for (int w = 0; w < n_items; ++w) {
     add_scaled3(out[items[w].j].acc, 1, partial[w].acc);
+    add_scaled3(out[items[w].j].jerk, 1, partial[w].jerk);
     out[items[w].j].pot += partial[w].pot;
   }
   for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
@@ -459,6 +499,6 @@ void exact_forces(int n, const int *ids, double t, Force *out) {
 #pragma omp parallel for schedule(dynamic, 64)
   for (int j = 0; j < n; ++j) {
     out[j] = (Force){.pot = particles[ids[j]].m / params.eps};
-    sum_lines(particles[ids[j]].x, 0, N, t - t_build, &out[j]);
+    sum_lines(particles[ids[j]].x, particles[ids[j]].v, 0, N, t - t_build, &out[j]);
   }
 }

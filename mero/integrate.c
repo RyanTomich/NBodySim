@@ -6,7 +6,6 @@ int N;
 Particle *particles;
 
 static double tick_time;
-static double force_noise;
 static bool per_particle;
 static long long n_events, n_updates;
 
@@ -27,7 +26,7 @@ Params default_params(void) {
       .method = BH,
       .mode = PER_PARTICLE,
       .eps = 0.002,
-      .step_fraction = 0.03,
+      .step_accuracy = 0.02,
       .t_end = 8,
       .dt_output = 1,
       .dt_global = 1.0 / 64,
@@ -46,6 +45,13 @@ Params default_params(void) {
   exit(1);
 }
 
+static double random_uniform(unsigned long long *state) {
+  unsigned long long z = (*state += 0x9E3779B97F4A7C15ull);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return ((z ^ (z >> 31)) >> 11) * 0x1p-53;
+}
+
 static void load_particles(const char *path) {
   FILE *file = fopen(path, "r");
   if (!file || fscanf(file, "%d", &N) != 1 || N < 2) fail("read", path);
@@ -61,54 +67,47 @@ static void load_particles(const char *path) {
     mass += p->m;
   }
   fclose(file);
+  unsigned long long state = 1;
   for (int i = 0; i < N; ++i) {
     add_scaled3(particles[i].x, -1 / mass, center);
     add_scaled3(particles[i].v, -1 / mass, velocity);
+    for (int k = 0; k < 3; ++k)
+      particles[i].x[k] += params.perturbation * (2 * random_uniform(&state) - 1);
   }
 }
 
-static double dynamical_step(double pot, const double *acc) {
-  return params.step_fraction * sqrt(fabs(pot)) / (norm3(acc) + 1e-300);
+static double step_rule(double pot, const double *acc, const double *jerk) {
+  const double phi = fabs(pot);
+  return params.step_accuracy * sqrt(phi / (sqrt(phi) * norm3(jerk) / 12 + dot3(acc, acc) / 24));
 }
 
 static double natural_step_of(const Particle *p) {
-  const double h_start = dynamical_step(p->pot, p->acc[0]);
-  if (p->t_acc[1] < 0) return h_start;
-  double jerk[3], h = h_start;
-  for (int k = 0; k < 3; ++k) jerk[k] = (p->acc[0][k] - p->acc[1][k]) / (p->t_acc[0] - p->t_acc[1]);
-  for (int iteration = 0; iteration < 2; ++iteration) {
-    double acc_end[3];
-    for (int k = 0; k < 3; ++k) acc_end[k] = p->acc[0][k] + jerk[k] * h;
-    const double pot_end = p->pot - dot3(p->acc[0], p->v) * h;
-    h = 0.5 * (h_start + dynamical_step(pot_end, acc_end));
+  double h = step_rule(p->pot, p->acc, p->jerk);
+  for (int iteration = 0; iteration < 3; ++iteration) {
+    double acc_middle[3], jerk_middle[3];
+    for (int k = 0; k < 3; ++k) {
+      acc_middle[k] = p->acc[k] + p->jerk[k] * h / 2 + p->snap[k] * h * h / 8;
+      jerk_middle[k] = p->jerk[k] + p->snap[k] * h / 2;
+    }
+    h = step_rule(p->pot - dot3(p->acc, p->v) * h / 2, acc_middle, jerk_middle);
   }
   return h;
 }
 
-static StepError step_error(const Particle *p, const double *a_new, double t) {
-  const double h = t - p->t_acc[0];
-  StepError e = {.noise = 1.2 * h * force_noise * norm3(a_new)};
-  if (p->t_acc[1] < 0) return e;
-  const double d01 = h, d12 = p->t_acc[0] - p->t_acc[1];
-  for (int k = 0; k < 3; ++k) {
-    const double jerk = (a_new[k] - p->acc[0][k]) / d01;
-    const double snap = 2 * (jerk - (p->acc[0][k] - p->acc[1][k]) / d12) / (d01 + d12);
-    e.dv[k] = h * h * h / 12 * snap;
-    e.dx[k] = -h * h * h / 6 * (jerk - 0.5 * h * snap);
-  }
-  return e;
-}
-
 static void finish_step(int i, const Force *f, double t, double h) {
   Particle *p = &particles[i];
-  const StepError e = step_error(p, f->acc, t);
-  memmove(p->acc[1], p->acc[0], 2 * sizeof p->acc[0]);
-  memmove(p->t_acc + 1, p->t_acc, 2 * sizeof p->t_acc[0]);
-  memcpy(p->acc[0], f->acc, sizeof f->acc);
-  p->t_acc[0] = t;
+  double dx[3], dv[3];
+  for (int k = 0; k < 3; ++k) {
+    dx[k] = -h * h * h / 6 * p->jerk[k];
+    dv[k] = h * h / 12 * (f->jerk[k] - p->jerk[k]);
+    p->snap[k] = (f->jerk[k] - p->jerk[k]) / (t - p->t_acc);
+  }
+  add_scaled3(p->v, 0.5 * h, f->acc);
+  memcpy(p->acc, f->acc, sizeof f->acc);
+  memcpy(p->jerk, f->jerk, sizeof f->jerk);
+  p->t_acc = t;
   p->pot = f->pot;
-  record_step_error(i, &e);
-  add_scaled3(p->v, 0.5 * h, p->acc[0]);
+  record_step_error(i, dx, dv);
 }
 
 static void join_group(int i, long long end_tick) {
@@ -194,7 +193,7 @@ static void integrate_interval(long long now, long long sync) {
       }
       if (p->step_ticks < 1) p->step_ticks = 1;
       if (p->step_ticks > sync - now) p->step_ticks = sync - now;
-      add_scaled3(p->v, 0.5 * p->step_ticks * tick_time, p->acc[0]);
+      add_scaled3(p->v, 0.5 * p->step_ticks * tick_time, p->acc);
       join_group(active[q], now + p->step_ticks);
     }
     if (first)
@@ -216,6 +215,18 @@ static void write_snapshot(FILE *file, double t, const Force *exact) {
   fwrite(&t, sizeof t, 1, file);
   fwrite(frame, sizeof *frame, 9 * N, file);
   free(frame);
+}
+
+static double median_force_error(const Force *exact) {
+  double *relative_error = malloc(sizeof *relative_error * N);
+  for (int i = 0; i < N; ++i) {
+    double difference[3];
+    sub3(particles[i].acc, exact[i].acc, difference);
+    relative_error[i] = norm3(difference) / norm3(exact[i].acc);
+  }
+  const double median = median_of(relative_error, N);
+  free(relative_error);
+  return median;
 }
 
 static double total_energy(const Force *exact) {
@@ -253,10 +264,7 @@ void run(Params p) {
   force = malloc(sizeof *force * N);
   active = malloc(sizeof *active * N);
   everyone = malloc(sizeof *everyone * N);
-  for (int i = 0; i < N; ++i) {
-    particles[i].t_acc[1] = particles[i].t_acc[2] = -1;
-    everyone[i] = i;
-  }
+  for (int i = 0; i < N; ++i) everyone[i] = i;
   tick_time = params.dt_output / (double)TICKS_PER_OUTPUT;
   n_events = n_updates = 0;
   forces_init();
@@ -264,19 +272,20 @@ void run(Params p) {
   compute_forces(N, everyone, 0, force);
   exact_forces(N, everyone, 0, exact);
   for (int i = 0; i < N; ++i) {
-    memcpy(particles[i].acc[0], force[i].acc, sizeof force[i].acc);
+    memcpy(particles[i].acc, force[i].acc, sizeof force[i].acc);
+    memcpy(particles[i].jerk, force[i].jerk, sizeof force[i].jerk);
     particles[i].pot = force[i].pot;
   }
   online_init(exact);
-  const double energy0 = total_energy(exact);
-  force_noise = 2 * probe_force_error(exact, force, 0);
+  const double energy0 = total_energy(exact), initial_force_error = median_force_error(exact);
 
   make_directories(params.output_dir);
   FILE *snap_file = open_output(".snap", "wb"), *cost_file = open_output(".csv", "w");
   FILE *groups_file = open_output("_groups.csv", "w");
   fwrite(&N, sizeof N, 1, snap_file);
   write_snapshot(snap_file, 0, exact);
-  fprintf(cost_file, "t,events,updates,rebuilds,wall,dE,ferr\n0,0,0,0,0,0,%.3e\n", force_noise / 2);
+  fprintf(cost_file, "t,events,updates,rebuilds,wall,dE,ferr,eta\n0,0,0,0,0,0,%.3e,%.4g\n",
+          initial_force_error, params.step_accuracy);
   write_groups_header(groups_file);
 
   double wall = 0;
@@ -284,18 +293,20 @@ void run(Params p) {
     const double wall_start = omp_get_wtime(), t = output * params.dt_output;
     integrate_interval((output - 1) * TICKS_PER_OUTPUT, output * TICKS_PER_OUTPUT);
     wall += omp_get_wtime() - wall_start;
-    build_tree(t);
     exact_forces(N, everyone, t, exact);
-    compute_forces(N, everyone, t, force);
-    const double force_error = online_end_of_interval(t, exact, force, groups_file);
+    const double predicted_end = online_end_of_interval(t, groups_file);
     write_snapshot(snap_file, t, exact);
-    fprintf(cost_file, "%.5f,%lld,%lld,%lld,%.4f,%.4e,%.3e\n", t, n_events, n_updates, n_rebuilds,
-            wall, (total_energy(exact) - energy0) / fabs(energy0), force_error);
+    fprintf(cost_file, "%.5f,%lld,%lld,%lld,%.4f,%.4e,%.3e,%.4g\n", t, n_events, n_updates,
+            n_rebuilds, wall, (total_energy(exact) - energy0) / fabs(energy0),
+            median_force_error(exact), params.step_accuracy);
+    if (params.online_target > 0 && per_particle)
+      params.step_accuracy *=
+          fmin(1.25, fmax(0.5, sqrt(params.online_target / fmax(predicted_end, 1e-9))));
     fflush(cost_file);
     fflush(groups_file);
   }
   printf("%-22s wall %7.2f s  events %8lld  updates/N %7.1f  rebuilds %5lld  force error %.1e\n",
-         params.name, wall, n_events, (double)n_updates / N, n_rebuilds, force_noise / 2);
+         params.name, wall, n_events, (double)n_updates / N, n_rebuilds, initial_force_error);
   fflush(stdout);
   fclose(snap_file);
   fclose(cost_file);
