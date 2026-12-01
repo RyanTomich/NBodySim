@@ -1,0 +1,22 @@
+{
+  "distribution": "pbbs_ball",
+  "bodies": 100000,
+  "source": "pbbsbench/testData/geometryData/randPoints.C",
+  "source_revision": "3932578095bb73a2b5dbf8102ed5ebe3f5041b19",
+  "flags": [
+    "-s",
+    "-d",
+    "3"
+  ],
+  "positions": "native points preserved, no centering/rescaling; 2D Kuzmin embedded at z=0",
+  "mass": "equal masses; total mass 1",
+  "velocity": "zero/cold start",
+  "physics": "unsoftened Newtonian G=1",
+  "radius_quantiles": [
+    0.029965302910038738,
+    0.7933757088938362,
+    0.9965156587615409,
+    0.9999972708473145
+  ],
+  "realization": "PBBS deterministic hash sequence; sizes share point prefixes; no independent random-seed replicas"
+}

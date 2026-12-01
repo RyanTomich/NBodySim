@@ -20,7 +20,7 @@ class DistributionSuiteTests(unittest.TestCase):
             str(path) for path in INPUTS.glob("*/*.txt")
             if path.parent.name not in {"generated", "rebuilt"}
         }
-        self.assertEqual(len(expected), 88)
+        self.assertEqual(len(expected), 98)
         self.assertCountEqual(listed.splitlines(), expected)
 
     def test_source_solvers_on_saved_input(self):

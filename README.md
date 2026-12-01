@@ -18,7 +18,7 @@ SAMPLES=3 WARMUPS=1 STEPS=2 THREADS="1 4" bench/run_distributions.sh \
   gen-scenario/inputs/pbbs_cube/n256.txt
 ```
 
-With no input arguments, the sweep runs all 88 catalog states. It starts
+With no input arguments, the sweep runs all 98 catalog states. It starts
 each solver from the saved positions and velocities and uses the same
 softening length (`EPS=0.002` by default). See
 [the scenario catalog guide](gen-scenario/README.md) for settings and outputs.

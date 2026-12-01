@@ -15,7 +15,7 @@ choose a different destination.
 
 ## Scenario catalog
 
-Every checkout includes 88 saved initial states across 14 families in
+Every checkout includes 98 saved initial states across 14 families in
 `gen-scenario/inputs/`. Use a state directly from the repository root.
 
 ```sh
@@ -24,7 +24,7 @@ bench/run_distributions.sh gen-scenario/inputs/synthetic_disk/n2048_seed42.txt
 
 | Family (`inputs/` subfolder) | Body counts | States | Origin |
 | --- | --- | ---: | --- |
-| `pbbs_cube`, `pbbs_shell`, `pbbs_plummer`, `pbbs_ball`, `pbbs_kuzmin` | 256, 1024, 4096, 10000 | 20 | Native PBBS distributions with equal masses and total mass 1. |
+| `pbbs_cube`, `pbbs_shell`, `pbbs_plummer`, `pbbs_ball`, `pbbs_kuzmin` | 256, 1024, 4096, 10000, 50000, 100000 | 30 | Native PBBS distributions with equal masses and total mass 1. |
 | `synthetic_uniform`, `synthetic_clusters`, `synthetic_core_halo`, `synthetic_disk`, `synthetic_filament`, `synthetic_close_pairs`, `synthetic_unequal_masses` | 256, 2048, 10000 | 63 | Seeds 42, 43, and 44 at each size. Each cold start has zero velocity, total mass 1, and initial RMS radius 1. |
 | `galaxy_merger` | 256, 1024, 4096, 10000 | 4 | Original GalaxyMerger-derived, pre-relaxed two-disk setup. |
 | `spiral_merger` | 4096 | 1 | Revised live bulge, disk, and halo model with seeded spiral arms. The original movie used Plummer-softened gravity with `G=1` and `epsilon=0.06`. |
@@ -70,7 +70,9 @@ python3 gen-scenario/prepare.py --output gen-scenario/inputs/rebuilt
 By default, the script reads the repository-distribution study, two synthetic
 studies, and the revised spiral-merger movie study. Use `--repository-study`,
 `--synthetic-studies`, and `--spiral-study` for alternate source directories,
-or `--output` to choose the destination. The default destination is `inputs/`
+or `--output` to choose the destination. The 50,000- and 100,000-body PBBS
+states were generated separately from the same PBBS revision, with the flags
+recorded in their provenance files. The default destination is `inputs/`
 under `gen-scenario/`.
 
 Before copying, the script checks body counts, finite state values, positive
