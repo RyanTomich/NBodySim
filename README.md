@@ -1,6 +1,32 @@
 # 3D N-body simulator
 
-Simulate gravity in three dimensions and compare five solvers on the same initial conditions.
+Simulate gravity in three dimensions and compare solvers on the same initial conditions.
+
+## Simulation and distribution sweep
+
+The C23 simulator in `src/` provides direct, Barnes–Hut, and FMM forces
+with Plummer softening, plus global and per-particle leapfrog timesteps.
+With OpenMP, large tree builds summarize independent subtrees in parallel.
+Parents combine child moments in octant order. Run the fixed-timestep sweep
+on the checked-in scenario catalog:
+
+```sh
+make
+make test
+bench/run_distributions.sh --list
+SAMPLES=3 WARMUPS=1 STEPS=2 THREADS="1 4" bench/run_distributions.sh \
+  gen-scenario/inputs/pbbs_cube/n256.txt
+```
+
+With no input arguments, the sweep runs all 88 catalog states. It starts
+each solver from the saved positions and velocities and uses the same
+softening length (`EPS=0.002` by default). See
+[the scenario catalog guide](gen-scenario/README.md) for settings and outputs.
+`make build/simulate` builds the scenario study. Run
+`./build/simulate spiral_merger/n4096` from the repository root to produce
+snapshots and error diagnostics in `output/spiral_merger/n4096/`.
+
+The sections below document historical C17 tools that require a checkout containing `legacy/`.
 
 ## Run a simulation
 
@@ -103,6 +129,6 @@ for a short REBOUND comparison. Each reads the body count from the archived file
 
 ## Contribute to a solver
 
-Edit the gravity algorithm in [src/](src/). To add a solver, declare its descriptor in [solver.h](src/solver.h) and register it in [solver.c](src/solver.c).
+To add a compatibility solver, declare its descriptor in [solver.h](legacy/solver.h) and register it in [solver.c](legacy/solver.c).
 
 Add a behavioral regression case in [test_solver.c](tests/test_solver.c) and run `make test`. For an approximate solver, add `--compare-n2` to the timing command to measure final-state differences. To compare runtime, time `n2` separately with the same input, integrator, timestep, and step count. See the [repository guidelines](AGENTS.md) for contribution conventions.

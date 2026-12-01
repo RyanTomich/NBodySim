@@ -132,7 +132,7 @@ class CatalogTests(unittest.TestCase):
 
             command = [sys.executable, str(suite / "prepare.py")]
             subprocess.run(command, cwd=temporary, check=True, capture_output=True)
-            catalog = suite / "inputs/catalog"
+            catalog = suite / "inputs"
             states = list(catalog.glob("*/*.txt"))
             self.assertEqual(len(states), 4)
             self.assertTrue(all(path.read_bytes() == state.encode() for path in states))

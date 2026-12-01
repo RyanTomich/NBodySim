@@ -1,86 +1,116 @@
 #ifndef NBODY_H
 #define NBODY_H
-
-#include <stdbool.h>
-#include <stddef.h>
-
-typedef struct {
-    double x, y, z;
-} Vec3;
-
-typedef struct Simulation Simulation;
-
-/* Read-only state, excluding ownership and acceleration workspace.
- * Reacquire after simulate_with_solver: acceleration pointers can change roles.
- */
-typedef struct {
-    size_t count;
-    const double *w, *x, *y, *z;
-    const double *vx, *vy, *vz;
-    const double *ax, *ay, *az;
-} SimulationView;
-
-static inline Vec3 simulation_view_position(const SimulationView *state, size_t body)
-{
-    return (Vec3){state->x[body], state->y[body], state->z[body]};
+#include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#else
+#include <time.h>
+static inline int omp_get_max_threads(void) { return 1; }
+static inline int omp_get_num_threads(void) { return 1; }
+static inline int omp_get_thread_num(void) { return 0; }
+static inline double omp_get_wtime(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec + now.tv_nsec * 1e-9;
 }
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-/* One allocation owns the private header and thirteen contiguous arrays. Initialize the ten state arrays before use.
- * Creation failure sets *simulation to NULL; zero count is valid.
- * Destroy accepts NULL. Handles must not be copied as independent owners.
- */
-bool simulation_create(Simulation **simulation, size_t count);
-void simulation_destroy(Simulation *simulation);
-SimulationView simulation_view(const Simulation *simulation);
+typedef enum { DIRECT, BH, FMM } Method;
+typedef enum { GLOBAL, PER_PARTICLE } StepMode;
+
+constexpr int N_STRATA = 5;
+constexpr long long TICKS_PER_OUTPUT = 1LL << 30;
 
 typedef struct {
-    size_t count;
-    double *w, *x, *y, *z;
-    double *vx, *vy, *vz;
-    double *ax, *ay, *az;
-} MutableSimulationView;
+  const char *name;
+  const char *input;
+  bool recenter;
+  const char *output_dir;
+  Method method;
+  StepMode mode;
+  double eps;
+  double step_accuracy;
+  double perturbation;
+  double online_target;
+  double t_end;
+  double dt_output;
+  double dt_global;
 
-/* Borrowed arrays; reacquire views after integration swaps accelerations. */
-MutableSimulationView simulation_mutable_view(Simulation *simulation);
+  double theta_bh;
+  double theta_fmm;
+  int fmm_min_share;
+  int leaf_size;
+  double rebuild_interval;
+  double list_speed_margin;
+  double grid_subwork;
+} Params;
 
-/* Fill all three count-element outputs without modifying state or allocating.
- * Return NULL on success or a static error message on failure. Discard failed outputs.
- * Outputs must be disjoint from each other and state. Context is caller-owned;
- * any solver workspace must be prepared before simulation and reused per step.
- * Accelerations must depend only on current masses and positions, not velocities
- * or previous accelerations. After a drift, visible velocities are half-step values.
- */
-typedef const char *(*AccelerationSolver)(const SimulationView *state, double *ax,
-                                          double *ay, double *az, void *context);
+typedef struct {
+  double m, x[3], v[3];
+  double x_time;
+  double acc[3], jerk[3], snap[3], t_acc;
+  double pot;
+  double natural_step;
+  long long step_ticks;
+  int next_in_group;
+  int stratum;
+} Particle;
 
-typedef const char *(*Integrate)(Simulation *, double, size_t, AccelerationSolver, void *);
-/* NULL selects the default. Unknown names give a null function pointer. */
-Integrate parse_integrator(const char *name);
+typedef struct {
+  double acc[3], jerk[3], pot;
+} Force;
 
-/* Shared kick-drift-kick leapfrog loop with a whole-system acceleration solver.
- * Positive finite dt required. Each nonempty, positive-step call recomputes
- * initial accelerations from masses and positions, ignoring supplied acceleration
- * values, then evaluates once per step (steps + 1 solver calls in total).
- * Publish new acceleration only after evaluating all bodies; views then expire.
- * All integrators return NULL on success, with full-step velocities and final forces.
- * On force failure, return the callback's error and retain the last published
- * accelerations. Positions and velocities may have advanced: reset before reuse.
- * No allocation, conversion, or validation in this loop.
- * The solver must be nonnull; context may be NULL if the solver permits it.
- * Zero count or zero steps leaves state untouched and does not invoke the solver.
- */
-const char *simulate_with_solver(Simulation *simulation, double dt, size_t steps,
-                                 AccelerationSolver solver, void *context);
+extern Params params;
+extern int N;
+extern Particle *particles;
+Params default_params(void);
+void run(Params p);
+void benchmark(Params p, int steps, int samples, int warmups, const char *output);
 
-/* Kick-drift-kick for position-dependent forces. Recomputes initial acceleration
- * and makes steps+1 solver calls. No allocation. Zero steps/count is a no-op.
- * Views expire after integration; supplied accelerations are ignored. */
-const char *simulate_leapfrog_with_solver(Simulation *simulation, double dt, size_t steps,
-                                          AccelerationSolver solver, void *context);
+extern long long n_rebuilds;
+void forces_init(void);
+void forces_free(void);
+void build_tree(double t);
+bool rebuild_due(double t);
+void update_tree_after_kicks(const int *kicked, int n, double t);
+void compute_forces(int n, const int *ids, double t, Force *out);
+void exact_forces(int n, const int *ids, double t, Force *out);
 
-/* Forward Euler uses the supplied acceleration for the first step and invokes
- * the solver once after each step. The same dt, view and no-op rules apply. */
-const char *simulate_euler_with_solver(Simulation *simulation, double dt, size_t steps,
-                                       AccelerationSolver solver, void *context);
+void online_init(const Force *exact);
+void online_free(void);
+void record_step_error(int i, const double *dx, const double *dv);
+double online_end_of_interval(double t, FILE *groups_file);
+void write_groups_header(FILE *groups_file);
 
+static inline double dot3(const double *a, const double *b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+static inline double norm3(const double *a) { return sqrt(dot3(a, a)); }
+static inline void sub3(const double *a, const double *b, double *c) {
+  for (int k = 0; k < 3; ++k) c[k] = a[k] - b[k];
+}
+static inline void add_scaled3(double *a, double s, const double *b) {
+  for (int k = 0; k < 3; ++k) a[k] += s * b[k];
+}
+static inline double dist2(const double *a, const double *b) {
+  double d[3];
+  sub3(a, b, d);
+  return dot3(d, d);
+}
+static inline void *reserve(void *array, int *capacity, int n, size_t size) {
+  if (n <= *capacity) return array;
+  *capacity = n > 2 * *capacity ? n : 2 * *capacity;
+  return realloc(array, size * *capacity);
+}
+static inline int compare_doubles(const void *a, const void *b) {
+  const double p = *(const double *)a, q = *(const double *)b;
+  return (p > q) - (p < q);
+}
+static inline double median_of(double *a, int n) {
+  qsort(a, n, sizeof(double), compare_doubles);
+  return n ? a[n / 2] : 0;
+}
 #endif

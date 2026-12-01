@@ -19,31 +19,39 @@ use Python 3.8+ and its standard library. See `README.md` for usage and
 
 ## Project Structure & Module Organization
 
-This is a C17 3D N-body simulator with an `n2` O(n²) gravity solver, three
-Barnes–Hut variants, and FMM.
+The C23 simulator in `src/` implements direct gravity, Barnes–Hut, and FMM
+with Plummer softening and global or per-particle leapfrog timesteps.
+`forces.c` owns the tree and force kernels, `integrate.c` advances the
+simulation, and `online.c` tracks integration error. `study.c` runs the
+scenario study and `benchmark.c` drives the fixed-step distribution sweep
+through `bench/run_distributions.sh`. Use inputs from the scenario catalog.
 
-- `src/nbody.h` defines public state views and the simulation interface;
-  `src/leapfrog.c` implements kick-drift-kick leapfrog and `src/euler.c` implements forward Euler.
-- `src/state.c` owns private storage and constructs borrowed array views.
-- `src/solver.*` defines the shared preparation, destruction, and metadata interface.
-  Backend descriptors live in `src/solver.h`. Keep the simulation storage layout in
-  `src/state.h`; executables access state through the views in `src/nbody.h`.
-- `src/gravity.c` and `src/gravity.h` provide shared direct gravity interactions and source-range accumulation.
-  `src/serial_barnes_hut.c` and `src/grouped_barnes_hut.c` own their private
-  monopoles and leaf traversal helpers. `src/parallel_barnes_hut.c` owns its
+The compatibility implementation in `legacy/` is C17 and provides an
+`n2` O(n²) gravity solver, three Barnes–Hut variants, and FMM. The detailed
+solver and integration contracts below describe that implementation.
+
+- `legacy/nbody.h` defines public state views and the simulation interface;
+  `legacy/leapfrog.c` implements kick-drift-kick leapfrog and `legacy/euler.c` implements forward Euler.
+- `legacy/state.c` owns private storage and constructs borrowed array views.
+- `legacy/solver.*` defines the shared preparation, destruction, and metadata interface.
+  Backend descriptors live in `legacy/solver.h`. Keep the simulation storage layout in
+  `legacy/state.h`; executables access state through the views in `legacy/nbody.h`.
+- `legacy/gravity.c` and `legacy/gravity.h` provide shared direct gravity interactions and source-range accumulation.
+  `legacy/serial_barnes_hut.c` and `legacy/grouped_barnes_hut.c` own their private
+  monopoles and leaf traversal helpers. `legacy/parallel_barnes_hut.c` owns its
   single-particle-leaf tree, summary tasks, and independent target walks.
-- `src/n2.c` implements the all-pairs solver, including reusable private OpenMP
+- `legacy/n2.c` implements the all-pairs solver, including reusable private OpenMP
   acceleration buffers. Only this backend calls `n2_accelerations_serial`.
   Tree solvers report errors if their bounds or summaries are unrepresentable.
-- `src/io.*` handles instance files.
-- `src/octree.c` builds the bounded octree used by serial and grouped Barnes–Hut and FMM.
+- `legacy/io.*` handles instance files.
+- `legacy/octree.c` builds the bounded octree used by serial and grouped Barnes–Hut and FMM.
   Grouped Barnes–Hut validates every leaf member before reusing topology and refreshes
   all numerical summaries each call. Reuse is automatic; rebuilding occurs only
   when topology is unavailable or membership validation fails. Serial Barnes–Hut
   and FMM rebuild each call.
-- `src/fmm.c` owns the private expansion types and translation helper;
-  `src/generated/` contains the order-four tables and arithmetic.
-- `src/main.c` parses CLI arguments and prepares the selected solver.
+- `legacy/fmm.c` owns the private expansion types and translation helper;
+  `legacy/generated/` contains the order-four tables and arithmetic.
+- `legacy/main.c` parses CLI arguments and prepares the selected solver.
 - `tests/test_main.c` runs the public state and solver contract tests in
   `tests/test_state.c` and `tests/test_solver.c`; `tests/test_cli.sh` checks CLI
   behavior, and `tests/test_bench.sh` checks benchmark resets and failure handling.
@@ -54,11 +62,11 @@ Barnes–Hut variants, and FMM.
   directly to `figures/`. Add new figure types there; do not add plotting scripts
   under `bench/` or `results/`. Keep raw experiment data in `results/`.
 - `tests/data/` holds regression fixtures. Scenario preparation tools live in
-  `gen-scenario/`. Its tracked `inputs/catalog/` contains saved states and their
+  `gen-scenario/`. Its tracked `inputs/` contains saved states and their
   provenance. Keep locally generated inputs in ignored `inputs/generated/`
   and persistent benchmark artifacts in ignored `results/`.
 
-The Makefile automatically discovers C sources directly under `src/` and `tests/`.
+The Makefile automatically discovers C sources directly under `legacy/` and `tests/`.
 
 ## Editing Workflow
 
@@ -67,13 +75,6 @@ tree may contain ongoing changes; preserve unrelated edits and existing results.
 Keep changes in the owning module listed above, retain public/private header
 boundaries, and follow the architecture constraints below. Update README examples
 when command-line behavior changes.
-
-For order-four arithmetic changes, edit `generate_fmm_order4.py` and regenerate
-the checked-in header instead of editing generated expressions by hand:
-
-```sh
-python3 generate_fmm_order4.py > src/generated/laplace_order4.h
-```
 
 Add behavioral regression coverage for numerical or interface changes, run
 `make test`, and inspect the diff for unintended changes. For benchmark runner
@@ -86,7 +87,7 @@ saved artifacts. Run benchmark invocations sequentially: each rebuilds the share
 Run commands from the repository root:
 
 ```sh
-make                 # Build build/app and build/bench
+make                 # Build both simulators and their benchmark drivers
 make test            # Build and run unit, CLI, and benchmark-driver tests
 make clean           # Remove build/; preserve results/
 ./build/app tests/data/two_body.txt 0.01 100 > build/final.txt
@@ -251,7 +252,7 @@ iteration order when changing interfaces.
 
 Use standard C `assert` and name test functions `test_<behavior>`. Register new
 tests in the appropriate `test_state()` or `test_solver()` suite; register new
-suites in `tests/test_main.c`. Application sources except `src/main.c` are
+suites in `tests/test_main.c`. Application sources except `legacy/main.c` are
 linked automatically. Tests and fixtures must use public headers and views.
 Prefer table-driven behavioral cases and an independent numerical reference; do
 not assert private layouts, tree structure, pointer swaps, or traversal counts. Add regression tests for numerical or interface changes
@@ -260,7 +261,7 @@ callback consistency, malformed input, and saved-state round-tripping when relev
 
 ## Generating Additional Test Cases
 
-Use the checked-in states in `gen-scenario/inputs/catalog/` directly, or generate
+Use the checked-in states in `gen-scenario/inputs/` directly, or generate
 random inputs with `gen-scenario/gen_uniform_scenario.py`. The optional
 `gen-scenario/prepare.py` script rebuilds the catalog from completed studies.
 Both use Python 3's standard library. Run from the repository root.

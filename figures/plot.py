@@ -3,7 +3,7 @@
 
 Usage: python3 figures/plot.py DATA [DATA ...] [--baseline RUN]
 DATA may be a phase-summary.csv, comparison.csv, solver-sweep.csv, parallel-sweep.csv,
-timing-summary.csv, its run
+timing-summary.csv, a distribution-suite summary.tsv, its run
 folder, or a parent containing ordinary timing runs. Outputs are fixed-name 600-dpi PNGs
 saved beside this script; each run replaces the previous figure of that type.
 Parallel sweeps also export the plotted data to parallel-sweep.csv.
@@ -709,6 +709,111 @@ def draw_timing(plt, data, speedup=False):
     return fig
 
 
+SUITE_SOLVERS = (
+    ("n2", "Direct", "#333333", "o"),
+    ("barnes-hut", "Barnes–Hut", "#0072B2", "s"),
+    ("fmm", "FMM", "#D55E00", "^"),
+)
+
+
+def load_distribution_suite(path):
+    fields = ("mean_ms_per_step", "speedup_vs_n2_same_threads",
+              "position_rms_vs_n2", "velocity_rms_vs_n2")
+    rows = []
+    with path.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source, delimiter="\t"):
+            row["family"] = Path(row["input"]).parent.name
+            for name in ("bodies", "threads"):
+                row[name] = int(row[name])
+            for name in fields:
+                row[name] = float(row[name])
+            if (row["status"] != "ok"
+                    or any(not math.isfinite(row[name]) or row[name] < 0 for name in fields)
+                    or row["mean_ms_per_step"] == 0 or row["speedup_vs_n2_same_threads"] == 0):
+                raise ValueError("Invalid distribution-suite result in {}".format(path))
+            rows.append(row)
+    if not rows:
+        raise ValueError("Empty distribution suite: {}".format(path))
+    return rows
+
+
+def draw_distribution_runtime(plt, rows):
+    threads = sorted({row["threads"] for row in rows})
+    fig, axes = plt.subplots(1, len(threads), figsize=(7.2, 3.3), sharey=True,
+                             squeeze=False, layout="constrained")
+    for ax, count in zip(axes[0], threads):
+        for solver, label, color, marker in SUITE_SOLVERS:
+            groups = {}
+            for row in rows:
+                if row["solver"] == solver and row["threads"] == count:
+                    groups.setdefault(row["bodies"], []).append(row["mean_ms_per_step"])
+            for size, times in groups.items():
+                ax.scatter([size] * len(times), times, color=color, marker=marker,
+                           s=10, alpha=0.23, linewidths=0)
+            sizes = sorted(groups)
+            ax.plot(sizes, [statistics.median(groups[n]) for n in sizes],
+                    color=color, marker=marker, markersize=4, label=label)
+        ax.set(xscale="log", yscale="log", xlabel="Bodies",
+               title="{} thread{}".format(count, "" if count == 1 else "s"))
+        ax.grid(axis="y", which="major", alpha=0.2)
+    axes[0, 0].set_ylabel("Runtime (ms per step)")
+    axes[0, -1].legend(frameon=False)
+    return fig
+
+
+def draw_distribution_speedup(plt, rows):
+    threads = sorted({row["threads"] for row in rows})
+    families = sorted({row["family"] for row in rows})
+    largest = {family: max(row["bodies"] for row in rows if row["family"] == family)
+               for family in families}
+    fig, axes = plt.subplots(1, len(threads), figsize=(7.2, 4.8), sharey=True,
+                             sharex=True, squeeze=False, layout="constrained")
+    for ax, count in zip(axes[0], threads):
+        ax.axvline(1, color="#555555", linestyle="--", linewidth=0.8)
+        for offset, (solver, label, color, marker) in zip((-0.15, 0.15), SUITE_SOLVERS[1:]):
+            groups = {}
+            for row in rows:
+                family = row["family"]
+                if (row["threads"] == count and row["solver"] == solver
+                        and row["bodies"] == largest[family]):
+                    groups.setdefault(family, []).append(row["speedup_vs_n2_same_threads"])
+            ax.scatter([statistics.median(groups[f]) for f in families if f in groups],
+                       [i + offset for i, f in enumerate(families) if f in groups],
+                       color=color, marker=marker, s=24, label=label)
+        ax.set(xscale="log", xlabel="Speedup over direct gravity",
+               title="{} thread{}".format(count, "" if count == 1 else "s"))
+        ax.grid(axis="x", which="major", alpha=0.2)
+    axes[0, 0].set_yticks(range(len(families)), [f.replace("_", " ") for f in families])
+    axes[0, 0].invert_yaxis()
+    axes[0, -1].legend(frameon=False)
+    fig.suptitle("Largest input size in each family")
+    return fig
+
+
+def draw_distribution_accuracy(plt, rows):
+    threads = max(row["threads"] for row in rows)
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.4), sharex=True, layout="constrained")
+    for ax, field, title in zip(
+            axes, ("position_rms_vs_n2", "velocity_rms_vs_n2"), ("Position", "Velocity")):
+        zero = 0
+        for solver, label, color, marker in SUITE_SOLVERS[1:]:
+            pairs = [(row["speedup_vs_n2_same_threads"], row[field]) for row in rows
+                     if row["threads"] == threads and row["solver"] == solver]
+            zero += sum(error == 0 for _, error in pairs)
+            positive = [(speedup, error) for speedup, error in pairs if error > 0]
+            ax.scatter([point[0] for point in positive], [point[1] for point in positive],
+                       color=color, marker=marker, s=15, alpha=0.65, label=label)
+        ax.axvline(1, color="#555555", linestyle="--", linewidth=0.8)
+        ax.set(xscale="log", yscale="log", xlabel="Speedup over direct gravity",
+               ylabel=title + " RMS difference")
+        ax.grid(axis="y", which="major", alpha=0.2)
+        if zero:
+            ax.set_title("{} zero differences omitted".format(zero), fontsize=9)
+    axes[0].legend(frameon=False)
+    fig.suptitle("Final-state accuracy at {} thread{}".format(threads, "" if threads == 1 else "s"))
+    return fig
+
+
 def prepare_figures(paths, baseline=None, state_pairs=None):
     """Validate all data and output names before writing any figures.
 
@@ -728,7 +833,7 @@ def prepare_figures(paths, baseline=None, state_pairs=None):
         if path.is_file():
             kind = path.name
         else:
-            candidates = [name for name in ("phase-summary.csv", "comparison.csv", "solver-sweep.csv", "parallel-sweep.csv", "timing-summary.csv")
+            candidates = [name for name in ("phase-summary.csv", "comparison.csv", "solver-sweep.csv", "parallel-sweep.csv", "timing-summary.csv", "summary.tsv")
                           if (directory / name).is_file()]
             if len(candidates) > 1:
                 raise ValueError("Ambiguous dataset {}; pass a specific summary CSV".format(directory))
@@ -738,7 +843,14 @@ def prepare_figures(paths, baseline=None, state_pairs=None):
                 kind = "timing-summary.csv"
             else:
                 kind = "timing-parent"
-        if kind == "phase-summary.csv":
+        if kind == "summary.tsv":
+            rows = load_distribution_suite(directory / kind)
+            jobs.extend((
+                ("distribution-suite-runtime", draw_distribution_runtime, rows),
+                ("distribution-suite-speedup", draw_distribution_speedup, rows),
+                ("distribution-suite-accuracy", draw_distribution_accuracy, rows),
+            ))
+        elif kind == "phase-summary.csv":
             jobs.append(("phase-shares", draw_phase_shares,
                          read_shares(directory / kind)))
         elif kind in ("solver-sweep.csv", "parallel-sweep.csv"):

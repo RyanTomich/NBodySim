@@ -1,2 +1,2 @@
-/inputs/*
-!/inputs/catalog/
+/inputs/generated/
+/inputs/rebuilt/
