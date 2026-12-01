@@ -1044,6 +1044,193 @@ def save_parallel_sweep_table(data):
     print("Saved " + str(path))
 
 
+EVAL_METHODS = {"direct": ("Direct", "#333333", "o"), "barnes-hut": ("BH", "#0072B2", "^"),
+                "fmm": ("FMM", "#D55E00", "s")}
+
+
+def evaluation_data(root, experiment):
+    from evaluate import inputs
+
+    data = {}
+    missing = []
+    for name in inputs(experiment):
+        folder = root / experiment / name
+        if not (folder / "summary.csv").is_file():
+            missing.append(name)
+            continue
+        settings = json.loads((folder / "settings.json").read_text())
+        if (settings["experiment"], settings["input"]) != (experiment, name):
+            raise ValueError(f"Evaluation settings disagree with {folder}")
+        family, size = name.split("/")
+        n = int(size[1:])
+        with (folder / "summary.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        for row in rows:
+            if (row["experiment"], row["input"], row["family"], int(row["bodies"])) != (
+                    experiment, name, family, n):
+                raise ValueError(f"Inconsistent evaluation row in {folder}")
+            row["threads"] = int(row["threads"])
+            for field in ("mean_ms", "sd_ms", "worst_p90", "worst_p99", "strong_speedup",
+                          "bh_over_fmm", "partner_p90", "partner_p99", "theta"):
+                row[field] = float(row[field]) if row[field] else None
+                if row[field] is not None and not math.isfinite(row[field]):
+                    raise ValueError(f"Nonfinite {field} in {folder}")
+        published = [r for r in rows if r["phase"] == "publication"]
+        if not any(r["record"] == "selection" for r in published):
+            raise ValueError(f"Missing publication selections in {folder}")
+        data[family, n] = published
+    if missing:
+        print(f"Missing {experiment} slices: {', '.join(missing)}", file=sys.stderr)
+    return data
+
+
+def evaluation_caption(fig, notes):
+    # Reserve space in inches so longer crossover lists never cover the panels.
+    lines = [line for note in notes for line in textwrap.wrap(note, width=105)]
+    width, height = fig.get_size_inches()
+    footer = 0.16 * len(lines) + 0.12
+    fig.set_size_inches(width, height + footer)
+    fig.tight_layout(rect=(0, footer / (height + footer), 1, 1))
+    fig.text(0.045, 0.06 / (height + footer), "\n".join(lines), va="bottom", fontsize=7.5)
+
+
+def matched_note(row, tails=False):
+    if not row or row["status"] != "qualified":
+        return row["status"] if row else "unmeasured"
+    note = (f"BH/FMM time {row['bh_over_fmm']:.3g}×, p90 "
+            f"{100 * row['worst_p90']:.3g}% / {100 * row['partner_p90']:.3g}%")
+    if tails:
+        note += f", p99 {100 * row['worst_p99']:.3g}% / {100 * row['partner_p99']:.3g}%"
+    return note
+
+
+def draw_evaluation_force(plt, data):
+    from evaluate import FAMILIES, SIZES
+    from matplotlib.colors import Normalize
+    from matplotlib.cm import ScalarMappable
+
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3.6), squeeze=False)
+    notes = []
+    scale = Normalize(0.1, 0.8)
+    palette = plt.get_cmap("viridis")
+    for ax, family in zip(axes[0], FAMILIES):
+        name = family[5:].capitalize()
+        ax.set(title=name, xlabel="Worst-snapshot 90th-percentile force error (%)",
+               xscale="log", yscale="log")
+        ax.set_ylabel("Initial-snapshot time (ms/evaluation)")
+        # Establish both ceilings before autoscaling on the measured points.
+        ax.update_datalim([(0.1, 1), (1, 1)], updatey=False)
+        for ceiling in (0.1, 1):
+            ax.axvline(ceiling, color="0.6", linestyle=":", linewidth=1)
+        rows = data.get((family, SIZES["force"][0]), [])
+        if not rows:
+            ax.text(0.5, 0.5, "Unmeasured", transform=ax.transAxes, ha="center")
+            continue
+        match = next((r for r in rows if r["purpose"] == "FMM-matched"), None)
+        for row in rows:
+            if row["record"] != "measurement" or row["snapshot"] != "initial":
+                continue
+            solver, ms, error = row["solver"], row["mean_ms"], row["worst_p90"]
+            label, color, marker = EVAL_METHODS[solver]
+            if solver == "direct":
+                ax.axhline(ms, color=color, linestyle="--", label=label)
+                continue
+            if error is None or error == 0:
+                value = "undefined" if error is None else "0%"
+                notes.append(f"{name} {label} θ={row['theta']:g}: p90 {value}, {ms:.3g} ms.")
+                continue
+            is_bh = solver == "barnes-hut"
+            ax.scatter(100 * error, ms, marker=marker, s=36, zorder=3,
+                       color=palette(scale(row["theta"])) if is_bh else color,
+                       label=None if is_bh else label)
+            if match and match["status"] == "qualified" and (not is_bh or row["theta"] == match["theta"]):
+                ax.scatter(100 * error, ms, facecolors="none", edgecolors="black", s=105, zorder=4)
+        ax.legend(fontsize=8)
+        notes.append(f"{name} matched pair: {matched_note(match, tails=True)}.")
+    # Use a dedicated axis so the two plot panels retain equal widths.
+    notes.append("Dotted lines mark the 0.1% and 1% ceilings. Rings identify a measured match.")
+    evaluation_caption(fig, notes)
+    fig.subplots_adjust(top=0.81)
+    bar = fig.colorbar(ScalarMappable(norm=scale, cmap=palette),
+                       cax=fig.add_axes([0.37, 0.94, 0.28, 0.018]), orientation="horizontal")
+    bar.ax.set_title("Barnes–Hut opening angle θ", fontsize=8, pad=2)
+    bar.ax.tick_params(labelsize=7)
+    return fig
+
+
+def draw_evaluation_scaling(plt, data):
+    from evaluate import FAMILIES, SIZES
+
+    fig, axes = plt.subplots(2, 2, figsize=(8, 5.7), squeeze=False)
+    sizes = SIZES["scaling"]
+    notes = []
+    for col, family in enumerate(FAMILIES):
+        name = family[5:].capitalize()
+        top, bottom = axes[:, col]
+        top.set(title=name, xlabel="Body count", ylabel="Time at 1% ceiling (ms/step)",
+                xscale="log", yscale="log")
+        # A partial run can have only one finite x coordinate on a log axis.
+        top.set_xlim(min(sizes) / 1.25, max(sizes) * 1.25)
+        bottom.set(xlabel="Threads", ylabel="Strong speedup (1 thread / T threads)")
+        bottom.set_xticks([1, 4, 8, 16])
+        selections = {(n, r["solver"], r["threads"], r["purpose"]): r
+                      for (f, n), rows in data.items() if f == family
+                      for r in rows if r["record"] == "selection"}
+        if not selections:
+            for ax in (top, bottom):
+                ax.text(0.5, 0.5, "Unmeasured", transform=ax.transAxes, ha="center")
+            continue
+        for solver, (label, color, marker) in EVAL_METHODS.items():
+            rows = [selections.get((n, solver, 8, "1%")) for n in sizes]
+            times = [r["mean_ms"] if r and r["status"] == "qualified" else math.nan for r in rows]
+            deviations = [r["sd_ms"] if r and r["status"] == "qualified" else 0 for r in rows]
+            if any(math.isfinite(t) for t in times):
+                top.errorbar(sizes, times, yerr=deviations, color=color, marker=marker, label=label,
+                             markersize=4, capsize=2)
+            failed_sizes = [str(n) for n, r in zip(sizes, rows) if r and r["status"] != "qualified"]
+            if failed_sizes:
+                notes.append(f"{name} {label} exceeds the 1% ceiling at N={', '.join(failed_sizes)}.")
+            for n, style in ((10000, "-"), (100000, "--")):
+                points = sorted((t, r) for (size, s, t, p), r in selections.items()
+                                if (size, s, p) == (n, solver, "1%") and r["strong_speedup"] is not None)
+                if points:
+                    bottom.plot([t for t, r in points], [r["strong_speedup"] for t, r in points],
+                                color=color, marker=marker, markersize=3, linestyle=style)
+                for t, r in points:
+                    if r["status"] != "qualified":
+                        bottom.plot(t, r["strong_speedup"], "kx", markersize=8)
+        if top.get_legend_handles_labels()[0]:
+            top.legend(fontsize=8)
+        else:
+            top.text(0.5, 0.5, "Unmeasured", transform=top.transAxes, ha="center")
+        if not bottom.lines:
+            bottom.text(0.5, 0.5, "Unmeasured", transform=bottom.transAxes, ha="center")
+        winners = {}
+        for n in sizes:
+            for purpose in ("1%", "0.1%"):
+                eligible = [r for (size, _, t, p), r in selections.items()
+                            if (size, t, p) == (n, 8, purpose) and r["status"] == "qualified"]
+                if eligible:
+                    winners[n, purpose] = min(eligible, key=lambda r: r["mean_ms"])["solver"]
+        brackets = [(a, b) for a, b in zip(sizes, sizes[1:])
+                    if (a, "1%") in winners and (b, "1%") in winners
+                    and winners[a, "1%"] != winners[b, "1%"]]
+        for a, b in brackets:
+            notes.append(f"{name} 1% crossover, N={a:,}–{b:,}: "
+                         f"{EVAL_METHODS[winners[a, '1%']][0]} to {EVAL_METHODS[winners[b, '1%']][0]}.")
+        for n in sorted({n for pair in brackets for n in pair}):
+            match = selections.get((n, "barnes-hut", 8, "FMM-matched"))
+            notes.append(f"{name} N={n:,}: {matched_note(match)}.")
+        changes = [f"{n:,} ({EVAL_METHODS[winners[n, '0.1%']][0]})" for n in sizes
+                   if (n, "0.1%") in winners and winners[n, "0.1%"] != winners.get((n, "1%"))]
+        notes.append(f"{name} winner changes at 0.1%: " +
+                     (", ".join(changes) if changes else "none among measured sizes") + ".")
+    notes.insert(0, "Top: 8 threads; error bars show one sample SD. Bottom: solid 10,000 bodies, "
+                 "dashed 100,000. A cross marks a frozen setting outside the 1% ceiling.")
+    evaluation_caption(fig, notes)
+    return fig
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", nargs="*", type=Path, help="summary CSVs, run folders, or timing-run parent folders")
@@ -1056,12 +1243,26 @@ def main(argv=None):
                         metavar=("ACTUAL", "REFERENCE"), help="report labels for --compare-states")
     # Accept the former display option in existing commands. KS uses the full states.
     parser.add_argument("--cdf-central-fraction", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--evaluation", type=Path, help="render completed scaling and force slices under ROOT")
+    parser.add_argument("--only", choices=("force", "scaling"), help="render one evaluation figure")
     args = parser.parse_args(argv)
-    if not args.data and not args.compare_states and not args.cluster_state:
+    if args.only and not args.evaluation:
+        parser.error("--only requires --evaluation")
+    if args.evaluation and (args.data or args.compare_states or args.cluster_state or args.baseline):
+        parser.error("--evaluation takes its inputs from the specified root")
+    if not (args.data or args.compare_states or args.cluster_state or args.evaluation):
         parser.error("supply benchmark data, --cluster-state INPUT, or --compare-states ACTUAL REFERENCE")
     try:
         pairs = []
         jobs = prepare_figures(args.data, args.baseline, state_pairs=None if args.compare_states else pairs)
+        if args.evaluation:
+            for experiment in ([args.only] if args.only else ["scaling", "force"]):
+                data = evaluation_data(args.evaluation, experiment)
+                if data:
+                    draw = draw_evaluation_force if experiment == "force" else draw_evaluation_scaling
+                    jobs.append(("evaluation-" + experiment, draw, data))
+            if not jobs:
+                raise ValueError("No completed evaluation slices for the requested figures")
         if args.cluster_state:
             jobs.append(("cluster-setup", draw_cluster_state, read_state(args.cluster_state)))
         if args.compare_states:

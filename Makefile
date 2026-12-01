@@ -66,8 +66,15 @@ endif
 build/simulate: src/study.c $(SIM_SOURCES) src/nbody.h Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
 
+# Record the compiler and effective flags at build time for evaluation jobs.
+define record_evaluation_build
+	@{ $(CC) --version && printf '%s\n' 'CC=$(CC)' 'OPENMP=$(OPENMP)' 'LTO=$(LTO)' \
+	    'flags=$(CPPFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(LDFLAGS) $(LDLIBS) $(OPENMP_LIBS)'; } > $@.build.txt
+endef
+
 build/distribution_bench: src/benchmark.c $(SIM_SOURCES) src/nbody.h Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+	$(record_evaluation_build)
 
 build/app: $(SOURCES) $(HEADERS) Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -Ilegacy $(SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $@
@@ -116,6 +123,7 @@ build:
 	mkdir -p $@
 
 test: all build/nbody_force
+	python3 tests/test_evaluation.py
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py
 	python3 tests/test_figures.py
@@ -160,6 +168,7 @@ external-force-benchmark: build/distribution_bench build/nbody_force build/rebou
 
 build/nbody_force: bench/comparison/nbody_force.c bench/comparison/force_io.h $(SIM_SOURCES) src/nbody.h Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) -Isrc $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+	$(record_evaluation_build)
 
 build/rebound_force: bench/comparison/rebound_force.c bench/comparison/force_io.h $(REBOUND_DIR)/librebound.so Makefile | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -isystem $(REBOUND_DIR)/src $< \
