@@ -306,6 +306,79 @@ class EvaluationTests(unittest.TestCase):
             self.assertTrue((folder / "raw/input.txt").exists())
             self.assertFalse((folder / "summary.csv").exists())
 
+    def test_restart_reuses_complete_groups_and_replaces_partial_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = "pbbs_cube/n256"
+            design = ev.Design(steps=2, pilot_threads=1, thread_counts=(1,), angles=(0.2, 0.8),
+                               refinements=0, pilot=(0, 2), scaling=(0, 2))
+            original = ev.Slice.measure_group
+            executed = []
+
+            def interrupted(job, folder, key, setting, repetitions, state):
+                if len(executed) == 2:
+                    (folder / "acceleration.csv").write_text("interrupted output")
+                    raise KeyboardInterrupt()
+                executed.append(str(folder))
+                return original(job, folder, key, setting, repetitions, state)
+
+            host = {"available_physical_cores": 1, "host": "node-a"}
+            with patch.object(ev, "host_info", return_value=host), \
+                 patch.object(ev, "evaluation_id", return_value="test-id"):
+                with patch.object(ev.Slice, "measure_group", new=interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        ev.run_or_resume("comparison", name, root, design, "test-id", "test")
+                attempt = root / "test-id/comparison/pbbs_cube/.attempts/n256-resume"
+                saved = {p.relative_to(attempt): p.read_bytes() for p in attempt.rglob("complete.json")}
+                self.assertEqual(len(saved), 2)
+                self.assertFalse((root / "test-id/comparison" / name).exists())
+
+                def resumed(job, folder, key, setting, repetitions, state):
+                    self.assertNotIn(str(folder), executed)
+                    return original(job, folder, key, setting, repetitions, state)
+
+                host["host"] = "node-b"
+                with patch.object(ev.Slice, "measure_group", new=resumed):
+                    ev.run_or_resume("comparison", name, root, design, "test-id", "test")
+                final = root / "test-id/comparison" / name
+                self.assertFalse(attempt.exists())
+                for path, content in saved.items():
+                    self.assertEqual((final / path).read_bytes(), content)
+                samples = rows(final / "samples.csv")
+                unique = {tuple(row[k] for k in (*ev.KEY, "sample")) for row in samples}
+                self.assertEqual(len(samples), len(unique))
+                measured = [r for r in rows(final / "summary.csv") if r["record"] == "measurement"]
+                self.assertEqual(len(samples), sum(int(r["samples"]) for r in measured))
+                self.assertEqual({r["measurement_host"] for r in measured}, {"node-a", "node-b"})
+                for row in measured:
+                    times = [float(s["seconds"]) for s in samples if all(s[k] == row[k] for k in ev.KEY)]
+                    divisor = design.steps if row["workload"] == "trajectory" else 1
+                    self.assertAlmostEqual(float(row["mean_ms"]), statistics.mean(times) * 1000 / divisor)
+                with patch.object(ev, "run_slice", side_effect=AssertionError("reran published input")):
+                    ev.run_or_resume("comparison", name, root, design, "test-id", "test")
+
+    def test_cross_host_ratios_are_omitted(self):
+        a = dict(mean_ms=10, measurement_host="node-a")
+        b = dict(mean_ms=2, measurement_host="node-b")
+        for field in ("strong_speedup", "bh_over_fmm", "direct_over_solver"):
+            row = {}
+            ev.timing_ratio(row, a, b, field)
+            self.assertNotIn(field, row)
+            self.assertIn("cross-host", row["timing_warning"])
+
+    def test_resume_rejects_changed_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = ROOT / "gen-scenario/inputs/pbbs_cube/n256.txt"
+            design = replace(ev.Design(), pilot_threads=1)
+            args = ("force", "pbbs_cube/n256", root, source, design,
+                    {"available_physical_cores": 1}, "test")
+            with patch.object(ev, "run_experiment", side_effect=KeyboardInterrupt()):
+                with self.assertRaises(KeyboardInterrupt):
+                    ev.run_slice(*args, fingerprint="old")
+            with self.assertRaisesRegex(ValueError, "evaluation_id mismatch"):
+                ev.run_slice(*args, fingerprint="new", resume=True)
+
     def test_batch_submissions(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

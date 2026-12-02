@@ -6,6 +6,22 @@ The allocation requests one thread per core. Workers clear `SLURM_THREADS_PER_CO
 
 An allocation startup message does not mean the benchmark started. Look for `Worker started`, placement, and `Results` messages. Partial data lives under `<evaluation-id>/<experiment>/<family>/.attempts/`. Settings and raw files appear first; samples append after each measurement group, not during individual solver calls. A successful attempt is renamed to its published input directory with `summary.csv`.
 
+Evaluation retries reuse completed measurement groups in `.attempts/nN-resume/`.
+Each group has an atomic `complete.json` with samples, an output checksum, and
+host information. Only the interrupted group reruns, including its warmups;
+the aggregate CSVs are reconstructed without duplicate samples. Numerical
+settings and repetition counts are unchanged. Cross-host timing ratios are
+left blank and marked in the summary's `timing_warning` column.
+
+For the five missing 100,000-body comparisons, submit only the `comparison`
+inventory entries ending in `/n100000`, skipping completed inputs and active
+job names. Use `sbatch --partition=mit_preemptable --requeue --cpus-per-task=16
+--mem=4G --time=12:00:00` with `bench/evaluate.sbatch comparison INPUT --data
+results/evaluation --expect-id ID`. Compute `ID` using `python3 bench/evaluate.py
+id` after edits, and keep the scripts, inputs, and existing binaries unchanged
+until all five jobs finish. Requeue recovers completed groups after preemption;
+timeouts require resubmission. Prior fingerprint directories remain untouched.
+
 The older Engaging sweep launcher requires the legacy simulator sources, which are absent from this checkout. Its launch scripts remain supported, but this checkout cannot run that sweep end to end.
 
 ## Dynamic timesteps

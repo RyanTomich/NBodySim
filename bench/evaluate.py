@@ -16,7 +16,6 @@ import shlex
 import statistics
 import subprocess
 import sys
-import uuid
 
 from run import (ROOT, archive_input, distribution_errors, read_state, validate_bodies,
                  write_csv, write_json)
@@ -208,7 +207,16 @@ KEY = ("experiment", "input", "family", "bodies", "phase", "workload", "snapshot
 SUMMARY = KEY + ("record", "purpose", "status", "samples", "mean_ms", "sd_ms", "unit",
                  "qualified_budgets", "within_fmm_band", "p90", "p99", "initial_p90", "final_p90", "worst_p90", "worst_p99",
                  "snapshot_state", "reference", "output", "rebuilds", "strong_speedup", "partner",
-                 "partner_p90", "partner_p99", "bh_over_fmm", "direct_over_solver")
+                 "partner_p90", "partner_p99", "bh_over_fmm", "direct_over_solver",
+                 "measurement_host", "timing_warning")
+
+
+def timing_ratio(row, numerator, denominator, field):
+    if numerator.get("measurement_host") != denominator.get("measurement_host"):
+        row["timing_warning"] = "cross-host timing; ratio omitted"
+        print(f"Warning: {field}: {row['timing_warning']}", flush=True)
+    else:
+        row[field] = numerator["mean_ms"] / denominator["mean_ms"]
 
 
 class Slice:
@@ -218,7 +226,7 @@ class Slice:
         self.folder = folder
         self.design = design
         self.initial = folder / "raw/input.txt"
-        self.initial.parent.mkdir()
+        self.initial.parent.mkdir(exist_ok=True)
         archive_input(source, self.initial)
         self.bodies = read_state(self.initial)
         self.key = dict(experiment=experiment, input=name, family=name.split("/")[0],
@@ -227,19 +235,51 @@ class Slice:
             raise ValueError(f"Body count disagrees with input name {name}")
         self.rows = []
         self.ks = []
+        self.samples = []
+        self.host = {"host": platform.node()}
 
     def path(self, path):
         return str(path.relative_to(self.folder))
 
     def measure(self, phase, workload, snapshot, threads, setting, repetitions, state=None):
-        warmups, count = repetitions
-        d = self.design
         folder = self.folder / "raw" / phase / f"t{threads}" / workload / setting.label
         if snapshot:
             folder /= snapshot
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         key = dict(self.key, phase=phase, workload=workload, snapshot=snapshot,
                    threads=threads, **asdict(setting))
+        checkpoint = folder / "complete.json"
+        if checkpoint.exists():
+            saved = json.loads(checkpoint.read_text())
+            row, times = saved["row"], saved["times"]
+            if (any(row[k] != v for k, v in key.items())
+                    or saved["repetitions"] != list(repetitions)
+                    or len(times) != repetitions[1]
+                    or any(not math.isfinite(t) or t <= 0 for t in times)
+                    or hashlib.sha256((self.folder / row["output"]).read_bytes()).hexdigest()
+                    != saved["output_sha256"]):
+                raise ValueError(f"Invalid completed measurement: {checkpoint}")
+            print(f"Reusing: {folder.relative_to(self.folder)}", flush=True)
+        else:
+            print(f"Measuring: {folder.relative_to(self.folder)}", flush=True)
+            row, times = self.measure_group(folder, key, setting, repetitions, state)
+            row["measurement_host"] = self.host["host"]
+            temporary = checkpoint.with_suffix(".json.tmp")
+            write_json(temporary, dict(row=row, times=times, repetitions=repetitions, host=self.host,
+                       output_sha256=hashlib.sha256((self.folder / row["output"]).read_bytes()).hexdigest()))
+            temporary.replace(checkpoint)
+        self.samples.extend(dict(key, sample=i, seconds=t) for i, t in enumerate(times, 1))
+        temporary = self.folder / "samples.csv.tmp"
+        write_csv(temporary, KEY + ("sample", "seconds"), self.samples)
+        temporary.replace(self.folder / "samples.csv")
+        self.rows.append(row)
+        return row
+
+    def measure_group(self, folder, key, setting, repetitions, state):
+        """Run one unchanged driver call; only complete groups are recoverable."""
+        warmups, count = repetitions
+        d = self.design
+        workload, threads = key["workload"], key["threads"]
         with (folder / "stdout.log").open("w") as log, (folder / "stderr.log").open("w") as err:
             def run(command):
                 result = subprocess.run(command, cwd=ROOT, env=thread_env(threads), text=True,
@@ -281,11 +321,9 @@ class Slice:
                 raise ValueError(f"Missing rebuild count in {folder}")
             row["rebuilds"] = int(rebuild[1])
             validate_bodies(read_state(output), self.bodies)
-        with (self.folder / "samples.csv").open("a", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=KEY + ("sample", "seconds"))
-            writer.writerows(dict(key, sample=i, seconds=t) for i, t in enumerate(times, 1))
-        self.rows.append(row)
-        return row
+        else:
+            read_vectors(output, len(self.bodies))
+        return row, times
 
     def compare_trajectory(self, row, direct):
         row["reference"] = direct["output"]
@@ -368,9 +406,9 @@ class Slice:
                 if FMM in forces:
                     row.update(partner_p90=errors[FMM], partner_p99=forces[FMM]["worst_p99"])
                 if row["status"] == "qualified":
-                    row["bh_over_fmm"] = measured[setting]["mean_ms"] / measured[FMM]["mean_ms"]
+                    timing_ratio(row, measured[setting], measured[FMM], "bh_over_fmm")
             elif self.experiment == "distribution" and row["status"] == "qualified":
-                row["direct_over_solver"] = measured[DIRECT]["mean_ms"] / row["mean_ms"]
+                timing_ratio(row, measured[DIRECT], row, "direct_over_solver")
             self.rows.append(row)
 
 
@@ -448,7 +486,7 @@ def run_trajectories(job, pilot, direct, teams, repetitions):
         for s, row in measured.items():
             copy_errors(row, forces[s])
             if comparison and baseline:
-                row["strong_speedup"] = baseline[s]["mean_ms"] / row["mean_ms"]
+                timing_ratio(row, baseline[s], row, "strong_speedup")
         job.selections(choices, forces, measured, threads)
 
 
@@ -458,7 +496,8 @@ def copy_errors(trajectory, force):
         trajectory[field] = force.get(field)
 
 
-def run_slice(experiment, name, root, source, design, host, command, *, folder=None, fingerprint=None):
+def run_slice(experiment, name, root, source, design, host, command, *, folder=None, fingerprint=None,
+              resume=False):
     available = host["available_physical_cores"]
     teams = teams_for(experiment, name, design)
     required = max(design.pilot_threads, *teams)
@@ -474,16 +513,27 @@ def run_slice(experiment, name, root, source, design, host, command, *, folder=N
             ["otool", "-L", str(path)] if sys.platform == "darwin" else ["ldd", str(path)])}
     if folder is None:
         folder = root / experiment / name
-    folder.mkdir(parents=True, exist_ok=False)
+    folder.mkdir(parents=True, exist_ok=resume)
     print(f"Results: {folder}", flush=True)
     budgets = {"1%": BUDGETS["1%"]} if experiment == "distribution" else BUDGETS
-    write_json(folder / "settings.json", dict(experiment=experiment, input=name, source=str(source),
+    settings = dict(experiment=experiment, input=name, source=str(source),
                command=command, evaluation_id=fingerprint, design=asdict(design), budgets=budgets, match_band=0.10,
                threads=teams, build=build, host=host, revision=command_text(["git", "rev-parse", "HEAD"]),
                working_tree=command_text(["git", "status", "--short"]), placement={
                    k: os.environ.get(k) for k in ("OMP_PLACES", "OMP_PROC_BIND", "SLURM_JOB_ID",
-                                                  "SLURM_CPU_BIND", "SLURM_CPUS_PER_TASK")}))
+                                                  "SLURM_CPU_BIND", "SLURM_CPUS_PER_TASK")})
+    saved_settings = folder / "settings.json"
+    if saved_settings.exists():
+        previous = json.loads(saved_settings.read_text())
+        for field in ("experiment", "input", "evaluation_id", "design"):
+            if json.dumps(previous[field], sort_keys=True) != json.dumps(settings[field], sort_keys=True):
+                raise ValueError(f"Attempt {field} mismatch: {folder}")
+    else:
+        temporary = folder / "settings.json.tmp"
+        write_json(temporary, settings)
+        temporary.replace(saved_settings)
     job = Slice(experiment, name, source, folder, design, budgets)
+    job.host = dict(host, host=host.get("host", platform.node()))
     write_csv(folder / "samples.csv", KEY + ("sample", "seconds"), [])
     run_experiment(job, teams)
     if job.ks:
@@ -509,10 +559,10 @@ def run_or_resume(experiment, name, root, design, fingerprint, command):
             return
         if destination.exists():
             raise ValueError(f"Unexpected incomplete published directory: {destination}")
-        attempt = destination.parent / ".attempts" / f"{destination.name}-{uuid.uuid4().hex}"
+        attempt = destination.parent / ".attempts" / f"{destination.name}-resume"
         source = ROOT / "gen-scenario/inputs" / (name + ".txt")
         run_slice(experiment, name, root, source, design, host_info(), command,
-                  folder=attempt, fingerprint=fingerprint)
+                  folder=attempt, fingerprint=fingerprint, resume=True)
         # A rebuild or edit while this job ran also invalidates its measurements.
         if evaluation_id(design) != fingerprint:
             raise ValueError(f"Evaluation changed during the run. Attempt retained at {attempt}")
