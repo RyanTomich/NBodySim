@@ -184,6 +184,8 @@ def host_info():
                             for key in ("physical_package_id", "core_id")))
         physical = len(cores)
         details = command_text(["lscpu"]) + "\n" + Path("/proc/meminfo").read_text().splitlines()[0]
+    logical = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+    print(f"Worker placement: physical_cores={physical} logical_cpus={logical}", flush=True)
     available = min(physical, int(os.environ.get("SLURM_CPUS_PER_TASK", physical)))
     return {"host": platform.node(), "cpu_and_memory": details, "available_physical_cores": available}
 
@@ -563,6 +565,7 @@ def main(argv=None):
     if args.input not in names:
         parser.error("unknown input for this experiment; use the list command")
     try:
+        print(f"Worker started: host={platform.node()} job={os.environ.get('SLURM_JOB_ID')} input={args.input}", flush=True)
         root = args.data.resolve()
         fingerprint = evaluation_id(design)
         if args.expect_id is not None and fingerprint != args.expect_id:

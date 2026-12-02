@@ -389,15 +389,26 @@ class EvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             srun = work / "srun"
-            srun.write_text('#!/bin/sh\nprintf "%s\\n" "$OMP_PLACES" "$OMP_PROC_BIND" "$OMP_DYNAMIC" "$@"\n')
+            srun.write_text('#!/bin/sh\n[ -z "${SLURM_THREADS_PER_CORE+x}" ] || exit 99\nprintf "%s\\n" "$OMP_PLACES" "$OMP_PROC_BIND" "$OMP_DYNAMIC" "$@"\n')
             srun.chmod(0o755)
             env = {**os.environ, "PATH": str(work) + os.pathsep + os.environ["PATH"],
-                   "SLURM_SUBMIT_DIR": str(ROOT), "SLURM_CPUS_PER_TASK": "16"}
+                   "SLURM_SUBMIT_DIR": str(ROOT), "SLURM_CPUS_PER_TASK": "16",
+                   "SLURM_JOB_ID": "123", "SLURM_MEM_PER_NODE": "4096", "SLURM_THREADS_PER_CORE": "1"}
             command = ["bash", str(ROOT / "bench/evaluate.sbatch"), "scaling", "pbbs_cube/n1024",
                        "--data", "path with spaces"]
             args = subprocess.check_output(command, cwd=work, env=env, text=True).splitlines()
+            args = args[1:]  # Allocation startup record precedes the mocked step.
             self.assertEqual(args[:3], ["cores", "close", "FALSE"])
+            self.assertIn("--immediate=60", args)
+            self.assertIn("--mem=4096", args)
             self.assertIn("--cpus-per-task=16", args)
+            srun.write_text("#!/bin/sh\nexit 42\n")
+            self.assertEqual(subprocess.run(command, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 42)
+            older = ["bash", str(ROOT / "bench/engaging_worker.sbatch"), "path with spaces"]
+            env["SLURM_ARRAY_TASK_ID"] = "0"
+            self.assertEqual(subprocess.run(older, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 42)
+            srun.write_text('#!/bin/sh\n[ -z "${SLURM_THREADS_PER_CORE+x}" ] || exit 99\nexit 0\n')
+            self.assertEqual(subprocess.run(older, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 0)
             self.assertEqual(args[args.index("python3"):], ["python3", "-u", "bench/evaluate.py",
                                                             "run", *command[2:]])
 

@@ -116,6 +116,7 @@ def worker_placement():
 
 
 def worker(directory, task):
+    print(f"Worker started: host={socket.gethostname()} task={task}", flush=True)
     settings = json.loads((directory / "status.json").read_text())["settings"]
     points = [p for p in settings["configurations"] if p["array_task"] == task]
     if not points:

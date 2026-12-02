@@ -11,7 +11,7 @@
 
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
-module load gcc/12.2.0
+module load gcc/14.3.0 miniforge/24.3.0-0
 export CC=gcc OPENMP=1 LTO=1
 git rev-parse HEAD
 gcc --version

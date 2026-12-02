@@ -45,6 +45,8 @@ for binary in build/distribution_bench build/nbody_force; do
         echo "Build $binary with OPENMP=1 before submitting." >&2; exit 1;
     }
 done
+python3 -c 'import sys; assert sys.version_info >= (3, 8), "Python 3.8+ required"'
+[[ $(gcc -dumpversion | cut -d. -f1) -ge 14 ]] || { echo "Load GCC 14+ before submission." >&2; exit 1; }
 fingerprint=$(python3 bench/evaluate.py id)
 echo "Evaluation root: $data/$fingerprint"
 for experiment in "${experiments[@]}"; do
