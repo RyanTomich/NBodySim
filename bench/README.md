@@ -7,3 +7,32 @@ The allocation requests one thread per core. Workers clear `SLURM_THREADS_PER_CO
 An allocation startup message does not mean the benchmark started. Look for `Worker started`, placement, and `Results` messages. Partial data lives under `<evaluation-id>/<experiment>/<family>/.attempts/`. Settings and raw files appear first; samples append after each measurement group, not during individual solver calls. A successful attempt is renamed to its published input directory with `summary.csv`.
 
 The older Engaging sweep launcher requires the legacy simulator sources, which are absent from this checkout. Its launch scripts remain supported, but this checkout cannot run that sweep end to end.
+
+## Dynamic timesteps
+
+From the repository root on Engaging, build the two OpenMP binaries once. Each submission prints the fingerprinted results directory and the Slurm job IDs.
+
+```sh
+module load gcc/14.3.0 miniforge/24.3.0-0
+make CC=gcc OPENMP=1 build/timestep_bench build/nbody_force
+
+# Preview or submit one eight-core input. Each input runs all three solvers.
+bash bench/submit_timesteps.sh input pbbs_plummer/n4096 --dry-run
+bash bench/submit_timesteps.sh input pbbs_plummer/n4096
+
+# Submit the Plummer and cube 4,096-body inputs, or the full catalog table.
+bash bench/submit_timesteps.sh pilot
+bash bench/submit_timesteps.sh table
+
+# Request one scaling curve or all eligible inputs at 4,096, 10,000 and 100,000.
+bash bench/submit_timesteps.sh scaling pbbs_plummer/n4096
+bash bench/submit_timesteps.sh scaling --all
+```
+
+Use a catalog identifier including the seed where applicable, such as `synthetic_clusters/n10000_seed42`. The table includes saved states from 1,024 through 100,000 bodies. Pass `--data DIR`, `--partition NAME`, or `--time HH:MM:SS` to any submission. Dry runs preview the requested work and skip previously published inputs without querying Slurm. Live submissions also skip queued jobs. Scaling automatically submits or waits for the corresponding eight-core selection. Repeating a command resumes finished reference refinements and individual repetitions. A single reference integration must fit its allocation. Large Direct runs can require extending the time limit.
+
+Each measurement integrates the same input to physical time 1 with softening 0.002. Global steps are 1/128, 1/256, and 1/512. Per-particle runs use step accuracies 0.01, 0.02, and 0.04. The timer is the study's integration interval in seconds. It includes timestep scheduling, force updates, and tree work within the interval. Initial force preparation, diagnostics at the snapshots, and output are outside it. One warmup and five measured repetitions use fresh processes and rotating order.
+
+The runner halves the fixed Direct reference step from 1/1,024 through at most 1/16,384. Two successive endpoints must agree to 0.01% of the initial half-mass radius in particle RMS position. On the initial and refined final snapshots it matches the worst 90th-percentile Barnes–Hut force error to FMM's at theta 0.5, within 10%. Each solver keeps its tree settings throughout. Settings qualify when every measured endpoint's RMS position error is at most 0.1% of the initial half-mass radius. Select by median integration seconds. The inner 10% by initial radius and the 99th-percentile particle error provide additional diagnostics.
+
+Open the printed directory under `results/timesteps/`. Each completed `input/FAMILY/STATE/` contains `summary.json`, reference states, force calibration (when the reference converges), per-round measurements, and build/host settings. Each `scaling/FAMILY/STATE/` rechecks qualifying settings on 1, 4, 8, and 16 physical cores in the same allocation. Its raw rounds are grouped by hostname so a requeue can resume on the same node or start a new curve. Only a published summary is eligible for plotting. The timestep jobs can be submitted independently of the other Engaging evaluations.

@@ -72,6 +72,10 @@ define record_evaluation_build
 	    'flags=$(CPPFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(LDFLAGS) $(LDLIBS) $(OPENMP_LIBS)'; } > $@.build.txt
 endef
 
+build/timestep_bench: bench/timesteps/driver.c bench/comparison/force_io.h $(SIM_SOURCES) src/nbody.h Makefile | build
+	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) -Isrc -Ibench/comparison $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+	$(record_evaluation_build)
+
 build/distribution_bench: src/benchmark.c $(SIM_SOURCES) src/nbody.h Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
 	$(record_evaluation_build)
@@ -122,7 +126,8 @@ build/tests: $(TEST_SOURCES) $(HEADERS) Makefile | build
 build:
 	mkdir -p $@
 
-test: all build/nbody_force
+test: all build/nbody_force build/timestep_bench
+	python3 tests/test_timesteps.py
 	python3 tests/test_evaluation.py
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py

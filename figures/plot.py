@@ -535,20 +535,176 @@ def draw_comparison_scaling(plt, data):
     return fig, caption
 
 
+
+def timestep_data(root, phase, names):
+    data = {}
+    for name in names:
+        path = root / phase / name / "summary.json"
+        if not path.is_file():
+            continue
+        result = json.loads(path.read_text())
+        if (result["experiment_id"], result["phase"], result["input"]) != (root.resolve().name, phase, name):
+            raise ValueError(f"Timestep summary identity disagrees with {path}")
+        data[name] = result
+    return data
+
+
+def timestep_table(data, names):
+    import timesteps as ts
+
+    # One float per family keeps the full catalog printable, including seed replicates.
+    tables = []
+    for family in dict.fromkeys(n.split("/")[0] for n in names):
+        rows = []
+        for name in (n for n in names if n.startswith(family + "/")):
+            label = name.split("/")[1][1:].replace("_seed", " / ")
+            if name not in data:
+                rows.append(label + r" & \multicolumn{3}{c}{Pending} \\")
+                continue
+            picks = {(r["solver"], r["policy"]): r for r in data[name]["selected"]}
+            cells = []
+            for solver in ts.ev.SOLVERS:
+                fixed, dynamic = (picks[solver, p] for p in ts.POLICIES)
+                lines = []
+                for row in (fixed, dynamic):
+                    if row["status"] == "qualified":
+                        mark = r"$^{*}$" if row["coarsest"] else ""
+                        lines.append(f'{row["seconds"]:.3g} s / {100*row["error"]:.3g}' + r'\%' + mark)
+                    else:
+                        lines.append(row["status"].capitalize())
+                if all(r["status"] == "qualified" for r in (fixed, dynamic)):
+                    lines.append(f'{fixed["seconds"]/dynamic["seconds"]:.2f}' + r'$\times$')
+                cells.append(r"\shortstack{" + r" \\ ".join(lines) + "}")
+            rows.append(" & ".join([label, *cells]) + r" \\[2pt]")
+        title = family.replace("_", " ").title().replace("Pbbs", "PBBS")
+        tables.extend([r"\begin{table*}[tbp]", r"\centering\small",
+                       rf"\caption{{{title}. Eight-core integration to $T=1$. Each cell gives fixed time and error, "
+                       r"dynamic time and error, then fixed time divided by dynamic time.}",
+                       r"\begin{tabular}{lccc}\toprule",
+                       r"$N$ / seed & Direct & Barnes--Hut & FMM \\ \midrule",
+                       *rows, r"\bottomrule\end{tabular}", r"\par\smallskip\footnotesize "
+                       r"Errors are percentages of the initial half-mass radius. "
+                       r"$^{*}$ denotes the coarsest tested setting.", r"\end{table*}"])
+    write_fragment("evaluation-timestep-table", "\n".join(tables))
+
+
+def draw_timesteps(plt, data):
+    from matplotlib.lines import Line2D
+
+    fig, axes = plt.subplots(len(data), 3, squeeze=False, sharex=True, sharey=True,
+                             figsize=(FIGURE_WIDTH, 1.9*len(data)+1.15), layout="constrained")
+    styles = {"fixed": ("o", "#0072B2"), "dynamic": ("^", "#D55E00")}
+    for i, (name, result) in enumerate(data.items()):
+        picks = {(r["solver"], r["policy"]): r for r in result["selected"]}
+        for j, (solver, (title, _, _)) in enumerate(EVAL_METHODS.items()):
+            ax = axes[i, j]
+            ax.set_title(title if i == 0 else "")
+            ax.axvline(100*result["budget"], color="0.35", ls=":", lw=.8)
+            # symlog includes exact zero errors, which are possible for Direct.
+            ax.set_xscale("symlog", linthresh=.0001, linscale=.4)
+            ax.set_yscale("log")
+            for policy, (marker, color) in styles.items():
+                points = sorted((r for r in result["measurements"] if
+                                 (r["solver"], r["policy"]) == (solver, policy)), key=lambda r: r["step"])
+                ax.plot([100*r["error"] for r in points], [r["seconds"] for r in points],
+                        color=color, lw=.6, alpha=.65)
+                for r in points:
+                    x, y = 100*r["error"], r["seconds"]
+                    ax.errorbar(x, y, yerr=[[y-r["q1"]], [r["q3"]-y]], marker=marker,
+                                color=color, capsize=2, linestyle="none", markersize=4)
+                    if picks[solver, policy].get("step") == r["step"]:
+                        ax.plot(x, y, marker=marker, markersize=8, markerfacecolor="none",
+                                color=color, linestyle="none")
+                    label = f'1/{round(1/r["step"])}' if policy == "fixed" else f'{r["step"]:g}'
+                    ax.annotate(label, (x, y), xytext=(2, 4 if policy == "fixed" else -8),
+                                textcoords="offset points", fontsize=6, color=color)
+            if not any(r["solver"] == solver for r in result["measurements"]):
+                ax.text(.5, .5, picks[solver,"fixed"]["status"], transform=ax.transAxes,
+                        ha="center", va="center", fontsize=7)
+            if j == 0:
+                ax.set_ylabel(name.replace("pbbs_", "").replace("/", " / ") + "\nIntegration (s)")
+            ax.margins(x=.22, y=.2)
+    handles = [Line2D([], [], color=c, marker=m, label=p.capitalize()) for p,(m,c) in styles.items()]
+    axes[0, 0].legend(handles=handles, loc="best", fontsize=7)
+    fig.supxlabel("RMS position error (% of initial half-mass radius)")
+    return fig, ("Integration to $T=1$ on eight physical cores. Labels give global step size or "
+                 r"dynamic $\eta$. Bars span the timing interquartile range. The vertical line marks "
+                 r"the 0.1\% ceiling. Outlines identify the fastest measured qualifying settings.")
+
+
+def draw_timestep_scaling(plt, item):
+    name, result = item
+    fig, axes = plt.subplots(1, 3, sharex=True, sharey=True, figsize=(FIGURE_WIDTH, 2.65),
+                             layout="constrained")
+    for ax, (solver, (title, _, _)) in zip(axes, EVAL_METHODS.items()):
+        ax.set_title(title)
+        ax.plot([1,16], [1,16], ls=":", color="0.5", label="Ideal")
+        for policy, color, marker in (("fixed","#0072B2","o"), ("dynamic","#D55E00","^")):
+            points = sorted((r for r in result["measurements"] if
+                             (r["solver"], r["policy"]) == (solver, policy)), key=lambda r:r["threads"])
+            if not points:
+                continue
+            ax.plot([r["threads"] for r in points], [r["speedup"] for r in points],
+                    marker=marker, color=color, label=policy.capitalize())
+            for r in points:
+                if not r["passes"]:
+                    ax.plot(r["threads"], r["speedup"], marker="x", markersize=8, color="black")
+        unavailable = [r for r in result["selected"] if r["solver"] == solver and r["status"] != "qualified"]
+        if unavailable:
+            note = "\n".join(f'{r["policy"].capitalize()}: {r["status"]}' for r in unavailable)
+            ax.text(.02, .05, note, transform=ax.transAxes, fontsize=6)
+        ax.set_xticks([1, 4, 8, 16])
+        ax.legend(fontsize=6)
+    fig.supxlabel("Physical cores")
+    axes[0].set_ylabel("Speedup over one core")
+    return fig, (name.replace("_", r"\_") + r". Settings selected on eight cores. Each curve uses its own "
+                 r"one-core baseline. Crosses mark remeasurements above the trajectory-error ceiling.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evaluation", required=True, type=Path, metavar="ROOT",
-                        help="directory containing comparison, force or distribution evaluation slices")
+                        help="fingerprinted results directory for the selected evaluation")
     parser.add_argument("--only", choices=("comparison", "winners", "scaling", "force", "distribution",
-                                           "distribution-sweep"),
+                                           "distribution-sweep", "timesteps", "timestep-table", "timestep-scaling"),
                         help="render one exhibit (distribution-sweep also reads per-run samples.csv)")
+    parser.add_argument("--input", help="render a single timestep input, e.g. pbbs_plummer/n4096")
     args = parser.parse_args(argv)
 
     try:
         exhibits = ("comparison", "force", "distribution") if args.only is None else (args.only,)
         figures = []
         rendered = False
+        if args.input and args.only not in ("timesteps", "timestep-table", "timestep-scaling"):
+            parser.error("--input requires a timestep exhibit")
         for exhibit in exhibits:
+            if exhibit in ("timesteps", "timestep-table", "timestep-scaling"):
+                import timesteps as ts
+                names = ts.catalog()
+                if args.input:
+                    if args.input not in names:
+                        parser.error("unknown timestep input")
+                    names = [args.input]
+                phase = "scaling" if exhibit == "timestep-scaling" else "input"
+                data = timestep_data(args.evaluation, phase, names)
+                if not data:
+                    continue
+                rendered = True
+                if exhibit == "timestep-table":
+                    timestep_table(data, names)
+                elif exhibit == "timestep-scaling":
+                    for name, result in data.items():
+                        stem = "evaluation-timestep-scaling-" + name.replace("/", "-")
+                        figures.append((stem, draw_timestep_scaling, (name, result)))
+                else:
+                    pilot = {n: data[n] for n in ts.PILOT if n in data}
+                    if pilot and not args.input:
+                        figures.append(("evaluation-timesteps", draw_timesteps, pilot))
+                    else:
+                        for name, result in data.items():
+                            stem = "evaluation-timesteps-" + name.replace("/", "-")
+                            figures.append((stem, draw_timesteps, {name: result}))
+                continue
             experiment = "comparison" if exhibit in ("winners", "scaling") else exhibit
             if exhibit == "distribution-sweep":
                 experiment = "distribution"
