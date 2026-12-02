@@ -33,7 +33,7 @@ id` after edits, and keep the scripts, inputs, and existing binaries unchanged
 until all five jobs finish. Requeue recovers completed groups after preemption;
 timeouts require resubmission. Prior fingerprint directories remain untouched.
 
-The older Engaging sweep launcher requires the legacy simulator sources, which are absent from this checkout. Its launch scripts remain supported, but this checkout cannot run that sweep end to end.
+Force screening evaluates each setting once on each snapshot. For each force accuracy target, final timing includes the fastest eligible Barnes–Hut angle and the runner-up when its pilot time is within 10% of the fastest. Direct, FMM, and the combined set of finalist angles each receive one warmup and three measured force evaluations per snapshot. Final distribution trajectories also use one warmup and three measurements.
 
 ## Dynamic timesteps
 

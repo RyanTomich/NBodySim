@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
@@ -35,7 +35,27 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue(all((ROOT / "gen-scenario/inputs" / (n + ".txt")).is_file() for n in names))
         design = ev.Design()
         self.assertEqual((design.steps, design.dt, design.eps, design.pilot_threads, design.distribution),
-                         (64, 0.001, 0.002, 8, (3, 10)))
+                         (64, 0.001, 0.002, 8, (1, 3)))
+
+    def test_force_finalists_and_reselection(self):
+        a, b, c, d = [ev.Setting("barnes-hut", theta) for theta in (.1, .2, .3, .4)]
+        def measurement(error, cost):
+            return dict(worst_p90=error, mean_ms=cost)
+        pilot = {ev.DIRECT: measurement(0, 100), ev.FMM: measurement(.002, 20),
+                 a: measurement(.0009, 10), b: measurement(.0008, 11),
+                 c: measurement(.002, 15), d: measurement(.002, 16.51)}
+        fresh = {s: dict(row) for s, row in pilot.items() if s != d}
+        fresh[b]["mean_ms"] = 9
+        fresh[c]["worst_p90"] = .003
+        job = Mock(design=ev.Design(), budgets=ev.BUDGETS)
+        job.snapshots.return_value = fresh
+        ev.run_force(job, pilot, "direct-final")
+        job.snapshots.assert_called_once_with("publication", 8, [ev.DIRECT, ev.FMM, a, b, c],
+                                              "direct-final", (1, 3))
+        choices = job.selections.call_args.args[0]
+        self.assertEqual(choices["0.1%", "barnes-hut"], b)
+        self.assertEqual(choices["1%", "barnes-hut"], b)
+        self.assertIsNone(choices["FMM-matched", "barnes-hut"])
 
     def test_force_percentiles_and_zero_norm(self):
         direct = [(2, 0, 0)] * 3 + [(0, 0, 0)]
@@ -195,6 +215,8 @@ class EvaluationTests(unittest.TestCase):
                     self.assertAlmostEqual(float(row["mean_ms"]), statistics.mean(times) * 1000 / divisor)
                     self.assertTrue((folder / row["output"]).is_file())
                     if row["workload"] == "force":
+                        if row["phase"] == "pilot":
+                            self.assertEqual(int(row["samples"]), 1)
                         self.assertTrue((folder / row["reference"]).is_file())
                         self.assertTrue((folder / row["snapshot_state"]).is_file())
                         self.assertEqual(float(row["worst_p90"]),

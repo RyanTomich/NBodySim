@@ -40,9 +40,9 @@ class Design:
     angles: tuple = (0.1, 0.2, 0.3, 0.4, 0.6, 0.8)
     refinements: int = 4
     pilot: tuple = (1, 3)  # (discarded warmups, measured repetitions)
-    force: tuple = (3, 10)
+    force: tuple = (1, 3)
     scaling: tuple = (1, 5)
-    distribution: tuple = (3, 10)
+    distribution: tuple = (1, 3)
 
 
 @dataclass(frozen=True)
@@ -421,9 +421,7 @@ def run_experiment(job, teams):
     pilot_team = d.pilot_threads
     direct = job.measure("pilot", "trajectory", "", pilot_team, DIRECT, d.pilot)
     settings = [DIRECT, FMM] + [Setting("barnes-hut", angle) for angle in d.angles]
-    # Comparison calibrates accuracy once. Force latencies are a separate exhibit.
-    force_repetitions = (0, 1) if job.experiment == "comparison" else d.pilot
-    pilot = job.snapshots("pilot", pilot_team, settings, direct, force_repetitions)
+    pilot = job.snapshots("pilot", pilot_team, settings, direct, (0, 1))
     if job.experiment == "force":
         run_force(job, pilot, direct)
     elif job.experiment == "distribution":
@@ -434,8 +432,26 @@ def run_experiment(job, teams):
 
 def run_force(job, pilot, direct):
     d = job.design
-    choices = select(error_map(pilot), {s: row["mean_ms"] for s, row in pilot.items()})
-    fresh = job.snapshots("publication", d.pilot_threads, pilot, direct, d.force)
+    errors = error_map(pilot)
+    finalists = {DIRECT, FMM}
+    by_target = {}
+    for target in (*job.budgets, "FMM-matched"):
+        ranked = sorted((s for s in pilot if s.solver == "barnes-hut"
+                         and eligible(s, errors[s], target, errors[FMM])),
+                        key=lambda s: (pilot[s]["mean_ms"], s.label))
+        candidates = [s for s in ranked[:2]
+                      if pilot[s]["mean_ms"] <= 1.10 * pilot[ranked[0]]["mean_ms"]]
+        by_target[target] = candidates
+        finalists.update(candidates)
+
+    fresh = job.snapshots("publication", d.pilot_threads, [s for s in pilot if s in finalists],
+                          direct, d.force)
+    errors = error_map(fresh)
+    costs = {s: row["mean_ms"] for s, row in fresh.items()}
+    choices = select(errors, {s: costs[s] for s in (DIRECT, FMM)}, job.budgets)
+    for target, candidates in by_target.items():
+        qualifying = (s for s in candidates if eligible(s, errors[s], target, errors[FMM]))
+        choices[target, "barnes-hut"] = min(qualifying, key=lambda s: (costs[s], s.label), default=None)
     job.selections(choices, fresh, fresh, d.pilot_threads)
 
 
