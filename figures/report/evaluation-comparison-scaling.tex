@@ -1,0 +1,36 @@
+\begin{table*}[tbp]
+\centering
+\small
+\caption{Trajectory speedup relative to one physical core.}
+\label{tab:pbbs-comparison-scaling}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+ & & \multicolumn{3}{c}{4 cores} & \multicolumn{3}{c}{8 cores} & \multicolumn{3}{c}{16 cores} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+Family & $N$ & Direct & BH & FMM & Direct & BH & FMM & Direct & BH & FMM \\
+\midrule
+Cube & 4,096 & 3.91 & \textbf{3.57} & 3.56 & 7.07 & 4.61 & \textbf{4.85} & 12.29 & 6.26 & \textbf{6.66} \\
+Cube & 10,000 & 3.96 & 3.71 & \textbf{3.73} & 7.55 & 5.26 & \textbf{5.69} & 14.28 & 7.21 & \textbf{8.79} \\
+Cube & 100,000 & \multicolumn{9}{c}{Unmeasured} \\
+\addlinespace
+Ball & 4,096 & 3.88 & \textbf{3.67} & 3.60 & 6.71 & 4.74 & \textbf{4.89} & 11.68 & 6.74 & \textbf{7.19} \\
+Ball & 10,000 & 3.95 & 3.73 & \textbf{3.74} & 7.54 & 5.43 & \textbf{5.76} & 13.48 & 5.55 & \textbf{7.18} \\
+Ball & 100,000 & \multicolumn{9}{c}{Unmeasured} \\
+\addlinespace
+Shell & 4,096 & 3.88 & \textbf{3.31} & 3.22 & 6.85 & 3.59 & \textbf{3.67} & 11.76 & 4.48 & \textbf{4.52} \\
+Shell & 10,000 & 3.85 & \textbf{2.54} & 2.50 & 7.52 & 4.04 & \textbf{4.04} & 13.46 & \textbf{4.42} & 4.37 \\
+Shell & 100,000 & \multicolumn{9}{c}{Unmeasured} \\
+\addlinespace
+Plummer & 4,096 & 3.57 & 2.73 & \textbf{3.07} & 6.54 & 4.50 & \textbf{5.17} & 9.94 & 5.40 & \textbf{6.67} \\
+Plummer & 10,000 & 3.93 & \textbf{3.80} & 3.70 & 7.38 & \textbf{5.87} & 5.67 & 13.57 & 8.34 & \textbf{8.80} \\
+Plummer & 100,000 & \multicolumn{9}{c}{Unmeasured} \\
+\addlinespace
+Kuzmin & 4,096 & 3.81 & \textbf{3.49} & 3.19 & 6.39 & \textbf{4.36} & 3.72 & 10.16 & \textbf{5.83} & 4.60 \\
+Kuzmin & 10,000 & 3.53 & \textbf{3.04} & 2.82 & 6.92 & \textbf{4.67} & 4.55 & 9.76 & \textbf{4.51}$^{\dagger}$ & 4.21$^{\dagger}$ \\
+Kuzmin & 100,000 & \multicolumn{9}{c}{Unmeasured} \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\raggedright\footnotesize Speedup divides each solver's one-core mean time per step by its mean on the indicated cores. For each input and core count, bold marks the higher unrounded speedup between BH and FMM. $^{\dagger}$ marks a higher mean time than at the preceding core count. A dash indicates an unavailable value. Unmeasured indicates a missing case.
+\end{table*}
