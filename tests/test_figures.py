@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "figures"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "report"))
 import plot
 
 
@@ -20,9 +20,9 @@ class FigureTests(unittest.TestCase):
             data = {("pbbs_cube", 256): [{"threads": 8}]}
             with patch.object(plot, "OUTPUT", root), patch.object(plot, "evaluation_data", return_value=data):
                 self.assertEqual(plot.main(["--evaluation", folder, "--only", "winners"]), 0)
-            table = root / "report/evaluation-comparison.tex"
-            self.assertEqual(list((root / "report").iterdir()), [table])
-            self.assertFalse(list(root.glob("*.png")))
+            table = root / "tables/evaluation-comparison.tex"
+            self.assertEqual(list((root / "tables").iterdir()), [table])
+            self.assertFalse(list(root.rglob("*.png")))
             self.assertIn(r"\label{tab:pbbs-comparison}", table.read_text())
             for rule in (r"\toprule", r"\midrule", r"\bottomrule", r"\cmidrule", r"\addlinespace"):
                 self.assertIn(rule, table.read_text())

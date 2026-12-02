@@ -136,7 +136,6 @@ For total runtime over complete trajectories, add `--steps` and `--dt`:
 python3 bench/compare_external.py gen-scenario/inputs/pbbs_cube/n4096.txt \
   --steps 256 --dt 0.00025 --threads 4 --samples 3 \
   --rebound-dir /path/to/rebound --exafmm-dir /path/to/exafmm-t
-python3 figures/plot.py results/external-trajectory-RUN_ID/summary.csv
 ```
 
 REBOUND runs its native drift–kick–drift leapfrog. The ExaFMM-t adapter

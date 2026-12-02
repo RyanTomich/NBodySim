@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
-sys.path.insert(0, str(ROOT / "figures"))
+sys.path.insert(0, str(ROOT / "report"))
 import evaluate as ev
 import plot
 
@@ -127,18 +127,22 @@ class EvaluationTests(unittest.TestCase):
             data["pbbs_shell", 100000] = unmatched
             with patch.object(plot, "OUTPUT", work):
                 plot.write_comparison_table(data)
-                path = work / "report/evaluation-comparison.tex"
+                path = work / "tables/evaluation-comparison.tex"
                 table = path.read_text()
                 self.assertEqual(table.count(r"\textbf{2.00}"), 24)
-                self.assertIn(r"Cube & 100,000 & 12.00 & \textbf{2.00} & 5.00 & 0.210\% & 0.200\%", table)
-                self.assertIn(r"Shell & 100,000 & 12.00 & --- & \textbf{5.00} & --- & 10.000\%", table)
+                self.assertEqual(table.count("Cube &"), 1)
+                self.assertIn(r"\begin{minipage}{6in}", table)
+                self.assertIn(r" & 100,000 & 12.00 & \textbf{2.00} & 5.00 & 0.210 & 0.200", table)
+                self.assertIn(r" & 100,000 & 12.00 & --- & \textbf{5.00} & --- & 10.000", table)
                 del data["pbbs_ball", 4096]
                 plot.write_comparison_table(data)
-                self.assertIn(r"Ball & 4,096 & \multicolumn{5}{c}{Unmeasured}", path.read_text())
+                self.assertIn(r" & 4,096 & \multicolumn{5}{c}{Unmeasured}", path.read_text())
                 plot.write_scaling_table(data)
-                scaling = (work / "report/evaluation-comparison-scaling.tex").read_text()
+                scaling = (work / "tables/evaluation-comparison-scaling.tex").read_text()
+                self.assertEqual(scaling.count("Shell &"), 1)
+                self.assertIn(r"\begin{minipage}{\linewidth}", scaling)
                 self.assertIn(r"Cube & 4,096 & 4.00 & \textbf{4.00} & \textbf{4.00}", scaling)
-                self.assertIn(r"Shell & 100,000 & 4.00 & --- & 4.00", scaling)
+                self.assertIn(r" & 100,000 & 4.00 & --- & 4.00", scaling)
                 self.assertIn(r"Ball & 4,096 & \multicolumn{9}{c}{Unmeasured}", scaling)
             if os.environ.get("NBODY_TEST_RENDER") == "1":
                 import matplotlib
@@ -172,8 +176,11 @@ class EvaluationTests(unittest.TestCase):
             job.selections(choices, forces, measured, 8)
             with patch.object(plot, "OUTPUT", folder):
                 plot.write_distribution_table({("pbbs_cube", 256): job.rows})
-            table = (folder / "report/evaluation-distribution.tex").read_text()
-            self.assertIn(r"Cube & \textbf{5.00}$\times$ & 2.50$\times$ & 0.9\% & 0.2\%", table)
+            table = (folder / "tables/evaluation-distribution.tex").read_text()
+            self.assertIn(r"\begin{minipage}{4.5in}", table)
+            self.assertIn(r"Speedup ($\times$)", table)
+            self.assertIn(r"Force error (\%)", table)
+            self.assertIn(r"Cube & \textbf{5.00} & 2.50 & 0.9 & 0.2", table)
             measured[ev.FMM]["mean_ms"] = 1
             measured[ev.FMM]["worst_p90"] = forces[ev.FMM]["worst_p90"] = 0.012
             job.rows.clear()
@@ -181,8 +188,8 @@ class EvaluationTests(unittest.TestCase):
             job.selections(choices, forces, measured, 8)
             with patch.object(plot, "OUTPUT", folder):
                 plot.write_distribution_table({("pbbs_cube", 256): job.rows})
-            table = (folder / "report/evaluation-distribution.tex").read_text()
-            self.assertIn(r"Cube & 5.00$\times$ & \textbf{10.00}$\times$ & 0.9\% & 1.2\%$^{*}$", table)
+            table = (folder / "tables/evaluation-distribution.tex").read_text()
+            self.assertIn(r"Cube & 5.00 & \textbf{10.00} & 0.9 & 1.2$^{*}$", table)
 
     def test_real_drivers_and_portable_summaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -297,23 +304,23 @@ class EvaluationTests(unittest.TestCase):
                     self.assertEqual(plot.main(["--evaluation", str(slim), "--only", "distribution"]), 0)
                 self.assertIn("pbbs_kuzmin/n256", missing.getvalue())
                 self.assertNotIn("Missing scaling", missing.getvalue())
-                table = (work / "report/evaluation-distribution.tex").read_text()
+                table = (work / "tables/evaluation-distribution.tex").read_text()
                 self.assertIn(r"Family & BH & FMM & BH & FMM", table)
                 self.assertIn(r"Kuzmin & \multicolumn{4}{c}{Unmeasured}", table)
                 # Rendering is optional in a standard-library-only installation.
                 if os.environ.get("NBODY_TEST_RENDER") == "1":
                     with patch.object(plot, "OUTPUT", work):
                         self.assertEqual(plot.main(["--evaluation", str(slim), "--only", "force"]), 0)
-                        self.assertEqual((work / "report/evaluation-distribution.tex").read_text(), table)
+                        self.assertEqual((work / "tables/evaluation-distribution.tex").read_text(), table)
                         self.assertEqual(plot.main(["--evaluation", str(work), "--only", "distribution-sweep"]), 0)
                     from PIL import Image
                     for stem in ("evaluation-force", "evaluation-distribution-sweep-cube-n256"):
-                        with Image.open(work / (stem + ".png")) as image:
+                        with Image.open(work / "figures" / (stem + ".png")) as image:
                             self.assertEqual(image.format, "PNG")
                             self.assertEqual(image.width, 4200)
                             self.assertAlmostEqual(image.info["dpi"][0], 600, places=1)
-                        caption = (work / "report" / (stem + "-caption.tex")).read_text()
-                        self.assertIn("256 bodies", caption)
+                            self.assertIn("256 bodies", image.info["Description"])
+                    self.assertFalse(list(work.rglob("*-caption.tex")))
                     self.assertFalse(list(work.rglob("*.pdf")))
 
     def test_interrupted_job_has_no_summary(self):

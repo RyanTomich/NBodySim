@@ -3,15 +3,4 @@
 /plots/
 __pycache__/
 
-
-# Generated plots and animations. Keep plotting and report sources tracked.
-/figures/**/*.pdf
-/figures/**/*.svg
-/figures/**/*.png
-/figures/**/*.gif
-/figures/**/*.mp4
-/figures/**/*.html
-/figures/parallel-sweep.csv
-/figures/*distribution-errors.csv
-/figures/report/evaluation-distribution.tex
-/figures/report/evaluation-comparison.tex
+/report
