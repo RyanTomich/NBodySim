@@ -9,33 +9,72 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-import textwrap
 
 OUTPUT = Path(__file__).resolve().parent
 sys.path.insert(0, str(OUTPUT.parent / "bench"))
-from evaluate import Design, DISTRIBUTIONS, FAMILIES, FMM, PARALLEL_SIZES, SIZES, inputs
+from evaluate import Design, DISTRIBUTIONS, FAMILIES, FMM, KEY, PARALLEL_SIZES, SIZES, inputs
 
+FIGURE_WIDTH = 7
+FIGURE_DPI = 600
 STYLE = {
     "font.family": "serif",
     "font.serif": ["Times New Roman", "Times", "Nimbus Roman", "DejaVu Serif"],
-    "font.size": 9, "axes.labelsize": 10, "legend.fontsize": 9,
-    "xtick.labelsize": 9, "ytick.labelsize": 9,
+    "font.size": 9, "axes.labelsize": 9, "axes.titlesize": 9, "legend.fontsize": 8,
+    "xtick.labelsize": 8, "ytick.labelsize": 8,
     "axes.linewidth": 0.6, "xtick.major.width": 0.6, "ytick.major.width": 0.6,
     "xtick.major.size": 3, "ytick.major.size": 3,
     "axes.spines.top": False, "axes.spines.right": False,
-    "savefig.facecolor": "white",
+    "savefig.facecolor": "white", "axes.facecolor": "white", "figure.facecolor": "white",
+    "legend.frameon": False, "lines.linewidth": 1, "lines.markersize": 4,
+    "figure.labelsize": 9, "mathtext.fontset": "stix",
 }
 
 
-def save_figure(fig, name):
+def save_figure(fig, name, caption):
     # Preserve the chosen physical size; do not silently resize with a tight crop.
     path = OUTPUT / (name + ".png")
-    fig.savefig(path, dpi=600)
+    fig.savefig(path, dpi=FIGURE_DPI, format="png")
+    write_fragment(name + "-caption", caption)
     print("Saved " + str(path))
 
 
 EVAL_METHODS = {"direct": ("Direct", "#333333", "o"), "barnes-hut": ("BH", "#0072B2", "^"),
                 "fmm": ("FMM", "#D55E00", "s")}
+
+
+def write_fragment(name, content):
+    path = OUTPUT / "report" / (name + ".tex")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content + "\n", encoding="utf-8")
+    print(f"Saved {path}")
+
+
+def write_table(name, label, caption, layout, headings, rows, note):
+    lines = [
+        r"\begin{table*}[tbp]", r"\centering", r"\small",
+        rf"\caption{{{caption}}}", rf"\label{{{label}}}",
+        r"\setlength{\tabcolsep}{3pt}",
+        rf"\begin{{tabular}}{{{layout}}}",
+        r"\toprule", *headings, r"\midrule", *rows, r"\bottomrule",
+        r"\end{tabular}", r"\par\smallskip", r"\raggedright\footnotesize " + note,
+        r"\end{table*}",
+    ]
+    write_fragment(name, "\n".join(lines))
+
+
+def opening_angle_key(plt, fig, bounds):
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+
+    mapping = ScalarMappable(norm=Normalize(0.1, 0.8), cmap=plt.get_cmap("viridis"))
+    bar = fig.colorbar(mapping, cax=fig.add_axes(bounds), orientation="horizontal",
+                       ticks=[0.1, 0.4, 0.8])
+    bar.ax.set_title(r"BH opening angle $\theta$", pad=3)
+    return mapping
+
+
+def panel_label(ax, index):
+    ax.set_title(f"({chr(ord('a') + index)})", loc="left", fontweight="bold")
 
 
 def read_publication_row(row, experiment, teams):
@@ -118,105 +157,224 @@ def evaluation_data(root, experiment):
     return data
 
 
-def distribution_cells(row, fields):
-    if row["status"] != "qualified":
-        label = {"exceeds tolerance": "Over budget", "no measured match": "No match",
-                 "outside matching band": "Outside matching band", "unmeasured": "Unmeasured"}[row["status"]]
-        return [rf"\multicolumn{{{len(fields)}}}{{c}}{{{label}}}"]
-
-    cells = []
-    for field in fields:
-        value = row[field]
-        if field in ("direct_over_solver", "bh_over_fmm"):
-            cells.append(rf"{value:.2f}$\times$")
-        elif field == "theta":
-            cells.append(f"{value:g}")
+def distribution_budget_cells(rows):
+    selections = {r["solver"]: r for r in rows if r["record"] == "selection" and r["purpose"] == "1%"}
+    speeds, errors = [], []
+    for solver in ("barnes-hut", "fmm"):
+        row = selections[solver]
+        if solver == "fmm" and row["status"] == "exceeds tolerance":
+            closest = min((r for r in rows if r["record"] == "measurement" and r["solver"] == solver
+                           and r.get("worst_p90") is not None), key=lambda r: r["worst_p90"], default=None)
+            if closest is not None:
+                speeds.append(selections["direct"]["mean_ms"] / closest["mean_ms"])
+                errors.append(rf"{100 * closest['worst_p90']:.3g}\%$^{{*}}$")
+                continue
+        if row["status"] == "qualified":
+            speeds.append(row["direct_over_solver"])
+            errors.append(rf"{100 * row['worst_p90']:.3g}\%")
         else:
-            cells.append(rf"{100 * value:.3g}\%")
-    return cells
+            speeds.append(None)
+            errors.append({"exceeds tolerance": "Over budget", "unmeasured": "Unmeasured",
+                           "no measured match": "No match", "outside matching band": "Outside matching band"}[row["status"]])
+
+    fastest = max((speed for speed in speeds if speed is not None), default=None)
+    cells = []
+    for speed in speeds:
+        if speed is None:
+            cells.append("---")
+        elif speed == fastest:
+            cells.append(rf"\textbf{{{speed:.2f}}}$\times$")
+        else:
+            cells.append(rf"{speed:.2f}$\times$")
+    return cells + errors
 
 
 def write_distribution_table(data):
     (n,) = {size for _, size in data}
     (threads,) = {row["threads"] for rows in data.values() for row in rows}
-    budget_rows, matched_rows = [], []
+    budget_rows = []
     for family in DISTRIBUTIONS:
         name = family.split("_")[1].capitalize()
         rows = data.get((family, n))
-        if rows is None:
-            budget = [r"\multicolumn{6}{c}{Unmeasured}"]
-            matched = [r"\multicolumn{4}{c}{Unmeasured}"]
-        else:
-            selections = {(r["purpose"], r["solver"]): r for r in rows if r["record"] == "selection"}
-            budget = distribution_cells(selections["1%", "direct"], ("direct_over_solver",))
-            budget += distribution_cells(selections["1%", "barnes-hut"], ("direct_over_solver", "theta", "worst_p90"))
-            budget += distribution_cells(selections["1%", "fmm"], ("direct_over_solver", "worst_p90"))
-            matched = distribution_cells(selections["FMM-matched", "barnes-hut"],
-                                         ("bh_over_fmm", "theta", "worst_p90", "partner_p90"))
-        budget_rows.append(" & ".join([name, *budget]) + r" \\")
-        matched_rows.append(" & ".join([name, *matched]) + r" \\")
+        cells = distribution_budget_cells(rows) if rows else [r"\multicolumn{4}{c}{Unmeasured}"]
+        budget_rows.append(" & ".join([name, *cells]) + r" \\")
 
-    lines = [
-        r"\begin{table}[tbp]", r"\centering\small",
-        rf"\caption{{Gravity solver performance by distribution ({n:,} bodies, {threads} threads).}}",
-        r"\label{tab:evaluation-distribution}", r"\setlength{\tabcolsep}{3pt}",
-        r"\renewcommand{\arraystretch}{1.18}", r"\begin{minipage}{\linewidth}",
-        r"\smallskip\textbf{A. Speedup over direct at a 1\% force-error limit}\par",
-        r"Each speedup is direct time divided by solver time. Larger is faster.\par\smallskip",
-        r"\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrrrrr@{}}",
-        r"\hline & \multicolumn{1}{c}{Direct} & \multicolumn{3}{c}{Barnes--Hut (BH)} "
-        r"& \multicolumn{2}{c}{FMM} \\",
-        r"\cline{2-2}\cline{3-5}\cline{6-7}",
-        r"Family & Speedup & Speedup & BH angle & Error & Speedup & Error \\ \hline",
-        *budget_rows, r"\hline\end{tabular*}\par\bigskip",
-        r"\textbf{B. Barnes--Hut versus FMM at matched force error}\par",
-        r"BH is faster below $1\times$. FMM is faster above $1\times$.\par\smallskip",
-        r"\begin{tabular*}{\linewidth}{@{}l@{\extracolsep{\fill}}rrrr@{}}",
-        r"\hline Family & BH time / FMM time & BH angle & BH error & FMM error \\ \hline",
-        *matched_rows, r"\hline\end{tabular*}\par\smallskip",
-        rf"\footnotesize FMM uses a fixed opening angle of {FMM.theta:g}. "
-        r"Error is the larger 90th-percentile relative force error across the initial and final snapshots. "
-        r"A match requires BH error within $\pm10\%$ of FMM error.",
-        r"\end{minipage}", r"\end{table}",
-    ]
-    path = OUTPUT / "report/evaluation-distribution.tex"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
-    print(f"Saved {path}")
+    write_table("evaluation-distribution", "tab:evaluation-distribution",
+                rf"Speedup and force error by distribution ({n:,} bodies, {threads} threads).",
+                "lrrrr", [
+                    r"& \multicolumn{2}{c}{Speedup over direct} & \multicolumn{2}{c}{Force error (\%)} \\",
+                    r"\cmidrule(lr){2-3}\cmidrule(lr){4-5}", r"Family & BH & FMM & BH & FMM \\",
+                ], budget_rows,
+                rf"Speedup divides direct time by solver time. Bold marks the largest unrounded speedup. "
+                rf"FMM uses $\theta={FMM.theta:g}$. $^{{*}}$ marks the closest measured FMM error above "
+                r"the 1\% limit. Error is the larger 90th-percentile relative force error across the "
+                r"initial and final snapshots. A dash indicates an unavailable value. "
+                r"Unmeasured indicates missing measurements.")
 
 
-def evaluation_caption(fig, notes):
-    # Reserve space in inches for the force calibration notes.
-    lines = [line for note in notes for line in textwrap.wrap(note, width=105)]
-    width, height = fig.get_size_inches()
-    footer = 0.16 * len(lines) + 0.12
-    fig.set_size_inches(width, height + footer)
-    fig.tight_layout(rect=(0, footer / (height + footer), 1, 1))
-    fig.text(0.045, 0.06 / (height + footer), "\n".join(lines), va="bottom", fontsize=7.5)
+def distribution_sweep_data(root, published):
+    """Join each timed repetition to the error for its phase, workload and setting."""
+    sweep = {}
+    for (family, n), rows in published.items():
+        folder = root / "distribution" / family / f"n{n}"
+        steps = json.loads((folder / "settings.json").read_text())["design"]["steps"]
+        with (folder / "summary.csv").open(newline="") as stream:
+            measurements = {tuple(r[k] for k in KEY): r for r in csv.DictReader(stream)
+                            if r["record"] == "measurement"}
+        for row in measurements.values():
+            row["times"] = []
+        with (folder / "samples.csv").open(newline="") as stream:
+            for sample in csv.DictReader(stream):
+                row = measurements[tuple(sample[k] for k in KEY)]
+                times = row["times"]
+                if int(sample["sample"]) != len(times) + 1:
+                    raise ValueError(f"Out-of-order or duplicate sample in {folder}")
+                ms = 1000 * float(sample["seconds"])
+                if not math.isfinite(ms) or ms <= 0:
+                    raise ValueError(f"Invalid timing in {folder}")
+                times.append(ms / steps if row["workload"] == "trajectory" else ms)
+        for row in measurements.values():
+            if not row["times"] or len(row["times"]) != int(row["samples"]) or not math.isclose(
+                    sum(row["times"]) / len(row["times"]), float(row["mean_ms"]), rel_tol=1e-8):
+                raise ValueError(f"Samples disagree with summary in {folder}")
+
+        picks = {"1%": set(), "FMM-matched": set()}
+        for row in rows:
+            if row["record"] == "selection" and row["status"] == "qualified":
+                picks[row["purpose"]].add((row["solver"], row["theta"]))
+                if row["purpose"] == "FMM-matched":
+                    picks["FMM-matched"].add((FMM.solver, FMM.theta))
+        sweep[family, n] = (list(measurements.values()), picks)
+    return sweep
+
+
+def draw_distribution_sweep(plt, data):
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator
+
+    family, n, rows, picks = data
+    (team,) = {r["threads"] for r in rows}
+    fig, axes = plt.subplots(3, 2, figsize=(FIGURE_WIDTH, 5.6), sharex="col")
+    fig.subplots_adjust(left=0.12, right=0.98, top=0.80, bottom=0.10, wspace=0.24, hspace=0.43)
+    for index, ax in enumerate(axes.flat):
+        panel_label(ax, index)
+    axes[0, 0].set_title("Full sweep")
+    axes[0, 1].set_title("Selected error range")
+    highlights = {"1%": ("D", 44), "FMM-matched": ("o", 95)}
+    handles = [Line2D([], [], linestyle="none", marker=m, color=c, label=label)
+               for label, c, m in EVAL_METHODS.values()]
+    for purpose, (marker, _) in highlights.items():
+        label = "1% budget" if purpose == "1%" else "FMM match"
+        handles.append(Line2D([], [], linestyle="none", marker=marker, color="0.15",
+                              markerfacecolor="none", label=label))
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.08, 0.96),
+               ncol=3, columnspacing=1, handletextpad=0.3)
+    mapping = opening_angle_key(plt, fig, [0.64, 0.925, 0.27, 0.014])
+    notes = [rf"Accuracy sweep for {family[5:].capitalize()} ({n:,} bodies, {team} threads). "
+             r"Rows show initial force, final force, and trajectory timings. Columns show the "
+             r"full sweep and a linear detail view. Pale symbols show pilot samples. "
+             r"Diamonds and rings mark selected follow-up means. The dotted line marks 1\% error."]
+
+    # Use the same linear error window for all three workloads. Direct's zero
+    # error stays in the overview so nearby nonzero settings can be resolved.
+    selected = picks["1%"] | picks["FMM-matched"]
+    points = []
+    focus_errors = []
+    for r in rows:
+        theta = float(r["theta"]) if r["theta"] else None
+        setting = (r["solver"], theta)
+        error = 100 * float(r["worst_p90"]) if r["worst_p90"] else None
+        points.append((r, setting, error))
+        if r["phase"] != "pilot" and setting in selected and setting[0] != "direct" and error is not None:
+            focus_errors.append(error)
+    if focus_errors:
+        lo, hi = min(focus_errors), max(focus_errors)
+        pad = max(0.10 * hi, 0.18 * (hi - lo), 0.0001)
+        xlim = (max(0, lo - pad), hi + pad)
+        axes[0, 1].set_xlim(*xlim)
+
+    workloads = (("force", "initial", "Initial force", "ms/evaluation"),
+                 ("force", "final", "Final force", "ms/evaluation"),
+                 ("trajectory", "", "Trajectory", "ms/step"))
+    for (whole, detail), (workload, snapshot, label, unit) in zip(axes, workloads):
+        whole.set_xscale("symlog", linthresh=0.001)
+        whole.set_yscale("log")
+        whole.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
+        whole.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
+        whole.tick_params(axis="y", which="minor", labelleft=False)
+        whole.set_ylabel(f"{label}\n({unit})")
+        means = []
+        for ax in (whole, detail):
+            ax.grid(axis="y", color="0.88", linewidth=0.6)
+        whole.axvline(1, color="0.45", linestyle=":", linewidth=1)
+        if focus_errors and xlim[0] <= 1 <= xlim[1]:
+            detail.axvline(1, color="0.45", linestyle=":", linewidth=1)
+        for r, setting, error in points:
+            if (r["workload"], r["snapshot"]) != (workload, snapshot):
+                continue
+            solver, theta = setting
+            _, color, marker = EVAL_METHODS[solver]
+            if solver == "barnes-hut":
+                color = mapping.to_rgba(theta)
+            pilot = r["phase"] == "pilot"
+            visible = focus_errors and error is not None and xlim[0] <= error <= xlim[1]
+            for ax in ((whole, detail) if visible else (whole,)):
+                x = error if error is not None else -0.001
+                ax.scatter([x] * len(r["times"]), r["times"], marker=marker, color=color, s=14,
+                           alpha=0.44 if pilot else 0.96, edgecolors="0.25", linewidths=0.3, zorder=2 if pilot else 3)
+                if not pilot:
+                    for purpose, (outline, area) in highlights.items():
+                        if setting in picks[purpose]:
+                            ax.scatter(x, float(r["mean_ms"]), marker=outline, s=area, facecolors="none",
+                                       edgecolors="0.15", linewidths=0.75, zorder=4)
+            if visible and not pilot and setting in selected:
+                name = rf"BH $\theta={theta:g}$" if solver == "barnes-hut" else EVAL_METHODS[solver][0]
+                means.append(f"{name} {float(r['mean_ms']):.2f}")
+        if means:
+            notes.append(f"{label} means ({unit}) were " + ", ".join(means) + ".")
+        elif not focus_errors:
+            detail.text(0.5, 0.5, "No qualified setting", transform=detail.transAxes,
+                        ha="center", fontsize=8)
+        detail.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        detail.margins(y=0.16)
+
+    ticks = [0, 0.001, 0.01, 0.1, 1, 10]
+    if any(error is None for _, _, error in points):
+        ticks.insert(0, -0.001)
+    axes[-1, 0].set_xticks(ticks, ["n/a" if t < 0 else f"{t:g}" for t in ticks])
+    fig.supxlabel("Worst-snapshot 90th-percentile relative force error (%)", y=0.02)
+    if ticks[0] < 0:
+        notes.append("The n/a position denotes an undefined error.")
+    return fig, " ".join(notes)
 
 
 def matched_note(row):
     if not row or row["status"] != "qualified":
         return row["status"] if row else "unmeasured"
-    note = (f"BH/FMM time {row['bh_over_fmm']:.3g}×, p90 "
-            f"{100 * row['worst_p90']:.3g}% / {100 * row['partner_p90']:.3g}%")
-    note += f", p99 {100 * row['worst_p99']:.3g}% / {100 * row['partner_p99']:.3g}%"
-    return note
+    return (rf"BH/FMM time ratio {row['bh_over_fmm']:.3g}, BH/FMM p90 errors "
+            rf"{100 * row['worst_p90']:.3g}\% / {100 * row['partner_p90']:.3g}\%, and p99 errors "
+            rf"{100 * row['worst_p99']:.3g}\% / {100 * row['partner_p99']:.3g}\%")
 
 
 def draw_evaluation_force(plt, data):
-    from matplotlib.colors import Normalize
-    from matplotlib.cm import ScalarMappable
+    from matplotlib.lines import Line2D
 
-    fig, axes = plt.subplots(1, 2, figsize=(8, 3.6), squeeze=False)
-    notes = []
-    scale = Normalize(0.1, 0.8)
-    palette = plt.get_cmap("viridis")
-    for ax, family in zip(axes[0], FAMILIES):
+    fig, axes = plt.subplots(1, 2, figsize=(FIGURE_WIDTH, 2.9), sharey=True)
+    fig.subplots_adjust(left=0.10, right=0.98, bottom=0.19, top=0.70, wspace=0.15)
+    mapping = opening_angle_key(plt, fig, [0.63, 0.91, 0.27, 0.022])
+    n = SIZES["force"][0]
+    notes = [f"Force calibration for {n:,} bodies. The horizontal line shows direct evaluation time. "
+             r"Dotted lines mark the 0.1\% and 1\% ceilings. Rings identify a measured match."]
+    axes[0].set_ylabel("Initial force time (ms/evaluation)")
+    fig.supxlabel("Worst-snapshot 90th-percentile relative force error (%)", y=0.03)
+    handles = [Line2D([], [], color=color, marker=None if solver == "direct" else marker,
+                      linestyle="--" if solver == "direct" else "none", label=label)
+               for solver, (label, color, marker) in EVAL_METHODS.items()]
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.10, 0.95), ncol=3)
+    for index, (ax, family) in enumerate(zip(axes, FAMILIES)):
         name = family[5:].capitalize()
-        ax.set(title=name, xlabel="Worst-snapshot 90th-percentile force error (%)",
-               xscale="log", yscale="log")
-        ax.set_ylabel("Initial-snapshot time (ms/evaluation)")
+        ax.set(title=name, xscale="log", yscale="log")
+        panel_label(ax, index)
         # Establish both ceilings before autoscaling on the measured points.
         ax.update_datalim([(0.1, 1), (1, 1)], updatey=False)
         for ceiling in (0.1, 1):
@@ -224,6 +382,7 @@ def draw_evaluation_force(plt, data):
         rows = data.get((family, SIZES["force"][0]), [])
         if not rows:
             ax.text(0.5, 0.5, "Unmeasured", transform=ax.transAxes, ha="center")
+            notes.append(f"{name} was unmeasured.")
             continue
         match = next((r for r in rows if r["purpose"] == "FMM-matched"), None)
         for row in rows:
@@ -235,84 +394,117 @@ def draw_evaluation_force(plt, data):
                 ax.axhline(ms, color=color, linestyle="--", label=label)
                 continue
             if error is None or error == 0:
-                value = "undefined" if error is None else "0%"
-                notes.append(f"{name} {label} θ={row['theta']:g}: p90 {value}, {ms:.3g} ms.")
+                value = "undefined" if error is None else r"0\%"
+                notes.append(rf"{name} {label} $\theta={row['theta']:g}$ had p90 {value} at {ms:.3g} ms.")
                 continue
             is_bh = solver == "barnes-hut"
-            ax.scatter(100 * error, ms, marker=marker, s=36, zorder=3,
-                       color=palette(scale(row["theta"])) if is_bh else color,
+            ax.scatter(100 * error, ms, marker=marker, s=24, zorder=3, edgecolors="0.2", linewidths=0.3,
+                       color=mapping.to_rgba(row["theta"]) if is_bh else color,
                        label=None if is_bh else label)
             if match and match["status"] == "qualified" and (not is_bh or row["theta"] == match["theta"]):
-                ax.scatter(100 * error, ms, facecolors="none", edgecolors="black", s=105, zorder=4)
-        ax.legend(fontsize=8)
+                ax.scatter(100 * error, ms, facecolors="none", edgecolors="black", s=65, zorder=4)
         notes.append(f"{name} matched pair: {matched_note(match)}.")
-    # Use a dedicated axis so the two plot panels retain equal widths.
-    notes.append("Dotted lines mark the 0.1% and 1% ceilings. Rings identify a measured match.")
-    evaluation_caption(fig, notes)
-    fig.subplots_adjust(top=0.81)
-    bar = fig.colorbar(ScalarMappable(norm=scale, cmap=palette),
-                       cax=fig.add_axes([0.37, 0.94, 0.28, 0.018]), orientation="horizontal")
-    bar.ax.set_title("Barnes–Hut opening angle θ", fontsize=8, pad=2)
-    bar.ax.tick_params(labelsize=7)
-    return fig
+    return fig, " ".join(notes)
 
 
 def write_comparison_table(data):
-    lines = [
-        r"\begin{table}[tbp]\centering\footnotesize",
-        r"\caption{Eight-core trajectory time (ms/step) at matched BH and FMM force error.}",
-        r"\label{tab:pbbs-comparison}\setlength{\tabcolsep}{2pt}",
-        r"\begin{tabular}{@{}lrrrrrrrrl@{}}\hline",
-        r"& & \multicolumn{3}{c}{Time (ms/step)} & & \multicolumn{2}{c}{Force error} & & \\",
-        r"\cline{3-5}\cline{7-8}",
-        r"Family & $N$ & Direct & BH & FMM & $\theta_{\rm BH}$ & BH & FMM & BH/FMM & Fastest \\ \hline",
-    ]
+    lines = []
     for family in DISTRIBUTIONS:
         for n in SIZES["comparison"]:
             prefix = [family[5:].capitalize(), f"{n:,}"]
             rows = data.get((family, n))
             if rows is None:
-                cells = [r"\multicolumn{8}{c}{Unmeasured}"]
+                cells = [r"\multicolumn{5}{c}{Unmeasured}"]
             else:
                 times = {r["solver"]: r for r in rows if r["record"] == "measurement" and r["threads"] == 8}
                 match = next((r for r in rows if r["record"] == "selection" and r["threads"] == 8
                               and r["purpose"] == "FMM-matched"), None)
                 if match is None:
                     raise ValueError(f"Missing eight-core match outcome for {family}/n{n}")
-                fmm_error = times["fmm"]["worst_p90"]
-                bh_time = theta = bh_error = ratio = "---"
-                winner = "No match"
-                if match["status"] == "qualified":
-                    fastest = min(r["mean_ms"] for r in times.values())
-                    bh_time = f"{match['mean_ms']:.3g}"
-                    theta = f"{match['theta']:g}"
-                    bh_error = rf"{100 * match['worst_p90']:.3g}\%"
-                    ratio = f"{match['bh_over_fmm']:.3g}"
-                    winner = "/".join(EVAL_METHODS[s][0] for s, r in times.items() if r["mean_ms"] == fastest)
-                cells = [f"{times['direct']['mean_ms']:.3g}", bh_time, f"{times['fmm']['mean_ms']:.3g}", theta,
-                         bh_error, "---" if fmm_error is None else rf"{100 * fmm_error:.3g}\%", ratio, winner]
+                bh = match if match["status"] == "qualified" else None
+                methods = [times["direct"], bh, times["fmm"]]
+                fastest = min(row["mean_ms"] for row in methods if row is not None)
+                cells = []
+                for row in methods:
+                    if row is None:
+                        cells.append("---")
+                    else:
+                        value = f"{row['mean_ms']:,.2f}"
+                        cells.append(rf"\textbf{{{value}}}" if row["mean_ms"] == fastest else value)
+                for row in (bh, times["fmm"]):
+                    cells.append("---" if row is None or row["worst_p90"] is None
+                                 else rf"{100 * row['worst_p90']:.3f}\%")
             lines.append(" & ".join(prefix + cells) + r" \\")
-        lines.append(r"\hline")
-    lines.extend([r"\end{tabular}\par\smallskip", r"\begin{minipage}{\linewidth}\footnotesize",
-                  r"Error is the larger p90 relative acceleration error on the initial and direct-final snapshots. "
-                  r"BH is matched within $\pm10\%$ of FMM ($\theta=0.5$). Direct supplies the reference. "
-                  r"BH/FMM divides their mean times. Fastest uses the unrounded means for complete matches.",
-                  r"\end{minipage}\end{table}"])
-    path = OUTPUT / "report/evaluation-comparison.tex"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
-    print(f"Saved {path}")
+        if family != DISTRIBUTIONS[-1]:
+            lines.append(r"\addlinespace")
+    write_table("evaluation-comparison", "tab:pbbs-comparison",
+                "Trajectory time and matched force error on eight physical cores.", "lrrrrrr", [
+                    r"& & \multicolumn{3}{c}{Time (ms/step)} & \multicolumn{2}{c}{Force error (\%)} \\",
+                    r"\cmidrule(lr){3-5}\cmidrule(lr){6-7}", r"Family & $N$ & Direct & BH & FMM & BH & FMM \\",
+                ], lines,
+                r"Bold marks the lowest unrounded mean time. Relative error is the norm of the "
+                r"acceleration difference divided by the nonzero direct acceleration norm at the same position. "
+                r"We report the larger 90th percentile across the initial and final direct snapshots. "
+                r"BH is matched within 10\% of FMM error. A dash indicates an unavailable value. "
+                r"Unmeasured indicates a missing case.")
+
+
+def write_scaling_table(data):
+    teams = [team for team in Design().thread_counts if team != 1]
+    width = len(EVAL_METHODS)
+    columns = width * len(teams)
+    headings = [rf"\multicolumn{{{width}}}{{c}}{{{team} cores}}" for team in teams]
+    method_labels = [label for label, _, _ in EVAL_METHODS.values()]
+    lines = []
+    for family in DISTRIBUTIONS:
+        for n in PARALLEL_SIZES:
+            rows = data.get((family, n), [])
+            cells = [family[5:].capitalize(), f"{n:,}"]
+            if rows:
+                measured = {(r["solver"], r["threads"]): r for r in rows if r["record"] == "measurement"}
+                for previous, team in zip([1] + teams, teams):
+                    pair = [measured.get((solver, team)) for solver in ("barnes-hut", "fmm")]
+                    best_speedup = max(row["strong_speedup"] for row in pair) if all(pair) else None
+                    for solver in EVAL_METHODS:
+                        row = measured.get((solver, team))
+                        if row is None:
+                            cells.append("---")
+                            continue
+                        value = f"{row['strong_speedup']:.2f}"
+                        if solver != "direct" and row["strong_speedup"] == best_speedup:
+                            value = rf"\textbf{{{value}}}"
+                        prior = measured.get((solver, previous))
+                        if prior and row["mean_ms"] > prior["mean_ms"]:
+                            value += r"$^{\dagger}$"
+                        cells.append(value)
+            else:
+                cells.append(rf"\multicolumn{{{columns}}}{{c}}{{Unmeasured}}")
+            lines.append(" & ".join(cells) + r" \\")
+        if family != DISTRIBUTIONS[-1]:
+            lines.append(r"\addlinespace")
+    write_table("evaluation-comparison-scaling", "tab:pbbs-comparison-scaling",
+                "Trajectory speedup relative to one physical core.", "lr" + "r" * columns, [
+                    " & & " + " & ".join(headings) + r" \\",
+                    "".join(rf"\cmidrule(lr){{{3+i*width}-{2+(i+1)*width}}}" for i in range(len(headings))),
+                    "Family & $N$ & " + " & ".join(method_labels * len(teams)) + r" \\",
+                ], lines,
+                r"Speedup divides each solver's one-core mean time per step by its mean on the indicated cores. "
+                r"For each input and core count, bold marks the higher unrounded speedup between BH and FMM. "
+                r"$^{\dagger}$ marks a higher mean time than at the preceding core count. "
+                r"A dash indicates an unavailable value. "
+                r"Unmeasured indicates a missing case.")
 
 
 def draw_comparison_scaling(plt, data):
     from matplotlib.lines import Line2D
 
     teams = Design().thread_counts
-    fig, axes = plt.subplots(len(DISTRIBUTIONS), len(PARALLEL_SIZES), figsize=(8, 9),
+    fig, axes = plt.subplots(len(DISTRIBUTIONS), len(PARALLEL_SIZES), figsize=(FIGURE_WIDTH, 7.2),
                              sharex=True, sharey=True, squeeze=False)
     for i, family in enumerate(DISTRIBUTIONS):
         for j, n in enumerate(PARALLEL_SIZES):
             ax = axes[i, j]
+            panel_label(ax, i * len(PARALLEL_SIZES) + j)
             if i == 0:
                 ax.set_title(f"{n:,} bodies")
             if j == 0:
@@ -323,7 +515,7 @@ def draw_comparison_scaling(plt, data):
             ax.plot(teams, teams, color="0.55", linestyle="--", linewidth=1)
             rows = data.get((family, n), [])
             if not rows:
-                ax.text(0.5, 0.5, "Unmeasured", transform=ax.transAxes, ha="center")
+                ax.text(0.08, 0.78, "Unmeasured", transform=ax.transAxes)
                 continue
             for solver, (_, color, marker) in EVAL_METHODS.items():
                 speeds = {r["threads"]: r["strong_speedup"] for r in rows
@@ -336,15 +528,20 @@ def draw_comparison_scaling(plt, data):
     handles.append(Line2D([], [], label="Ideal linear speedup", color="0.55", linestyle="--"))
     fig.legend(handles=handles, loc="upper center", ncol=4)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
-    return fig
+    measured = sum(bool(data.get((family, n))) for family in DISTRIBUTIONS for n in PARALLEL_SIZES)
+    caption = (f"Trajectory speedup relative to one physical core for {measured} of {axes.size} inputs. "
+               "Rows identify distributions and columns identify body counts. The dashed line shows "
+               "ideal linear speedup. Gaps indicate unavailable timings. BH uses the FMM-matched setting.")
+    return fig, caption
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evaluation", required=True, type=Path, metavar="ROOT",
                         help="directory containing comparison, force or distribution evaluation slices")
-    parser.add_argument("--only", choices=("comparison", "winners", "scaling", "force", "distribution"),
-                        help="render one exhibit (comparison includes both winners and scaling)")
+    parser.add_argument("--only", choices=("comparison", "winners", "scaling", "force", "distribution",
+                                           "distribution-sweep"),
+                        help="render one exhibit (distribution-sweep also reads per-run samples.csv)")
     args = parser.parse_args(argv)
 
     try:
@@ -353,6 +550,8 @@ def main(argv=None):
         rendered = False
         for exhibit in exhibits:
             experiment = "comparison" if exhibit in ("winners", "scaling") else exhibit
+            if exhibit == "distribution-sweep":
+                experiment = "distribution"
             data = evaluation_data(args.evaluation, experiment)
             if not data:
                 continue
@@ -360,9 +559,14 @@ def main(argv=None):
             if exhibit in ("comparison", "winners"):
                 write_comparison_table(data)
             if exhibit in ("comparison", "scaling"):
+                write_scaling_table(data)
                 figures.append(("evaluation-comparison-scaling", draw_comparison_scaling, data))
             elif exhibit == "distribution":
                 write_distribution_table(data)
+            elif exhibit == "distribution-sweep":
+                for (family, n), (rows, picks) in distribution_sweep_data(args.evaluation, data).items():
+                    name = f"evaluation-distribution-sweep-{family[5:]}-n{n}"
+                    figures.append((name, draw_distribution_sweep, (family, n, rows, picks)))
             elif exhibit == "force":
                 figures.append(("evaluation-force", draw_evaluation_force, data))
         if not rendered:
@@ -376,9 +580,9 @@ def main(argv=None):
                 import matplotlib.pyplot as plt
                 with plt.rc_context(STYLE):
                     for name, draw, data in figures:
-                        fig = draw(plt, data)
+                        fig, caption = draw(plt, data)
                         try:
-                            save_figure(fig, name)
+                            save_figure(fig, name, caption)
                         finally:
                             plt.close(fig)
     except (OSError, ValueError, KeyError, TypeError, ImportError) as error:

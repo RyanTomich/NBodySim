@@ -11,7 +11,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import warnings
 import unittest
 from unittest.mock import patch
 
@@ -110,24 +109,32 @@ class EvaluationTests(unittest.TestCase):
                 plot.write_comparison_table(data)
                 path = work / "report/evaluation-comparison.tex"
                 table = path.read_text()
-                self.assertEqual(table.count(" & BH " + r"\\"), 24)
-                self.assertIn(r"Cube & 100,000 & 12 & 2 & 5 & 0.4 & 0.21\% & 0.2\% & 0.4 & BH", table)
-                self.assertIn(r"Shell & 100,000 & 12 & --- & 5 & --- & --- & 10\% & --- & No match", table)
+                self.assertEqual(table.count(r"\textbf{2.00}"), 24)
+                self.assertIn(r"Cube & 100,000 & 12.00 & \textbf{2.00} & 5.00 & 0.210\% & 0.200\%", table)
+                self.assertIn(r"Shell & 100,000 & 12.00 & --- & \textbf{5.00} & --- & 10.000\%", table)
                 del data["pbbs_ball", 4096]
                 plot.write_comparison_table(data)
-                self.assertIn(r"Ball & 4,096 & \multicolumn{8}{c}{Unmeasured}", path.read_text())
+                self.assertIn(r"Ball & 4,096 & \multicolumn{5}{c}{Unmeasured}", path.read_text())
+                plot.write_scaling_table(data)
+                scaling = (work / "report/evaluation-comparison-scaling.tex").read_text()
+                self.assertIn(r"Cube & 4,096 & 4.00 & \textbf{4.00} & \textbf{4.00}", scaling)
+                self.assertIn(r"Shell & 100,000 & 4.00 & --- & 4.00", scaling)
+                self.assertIn(r"Ball & 4,096 & \multicolumn{9}{c}{Unmeasured}", scaling)
             if os.environ.get("NBODY_TEST_RENDER") == "1":
+                import matplotlib
+                matplotlib.use("Agg")
                 import matplotlib.pyplot as plt
-                fig = plot.draw_comparison_scaling(plt, data)
+                fig, caption = plot.draw_comparison_scaling(plt, data)
                 try:
                     self.assertEqual(len(fig.axes), 15)
                     self.assertEqual(list(fig.axes[0].lines[0].get_ydata()), [1, 4, 8, 16])
                     self.assertEqual(len(fig.axes[0].lines), 4)
+                    self.assertIn("14 of 15", caption)
                     fig.canvas.draw()
                 finally:
                     plt.close(fig)
 
-    def test_distribution_budget_and_matched_columns(self):
+    def test_distribution_speedup_and_error_columns(self):
         budget_bh = ev.Setting("barnes-hut", 0.4)
         matched_bh = ev.Setting("barnes-hut", 0.3)
         errors = {ev.DIRECT: 0, ev.FMM: 0.002, budget_bh: 0.009, matched_bh: 0.0021}
@@ -146,22 +153,16 @@ class EvaluationTests(unittest.TestCase):
             with patch.object(plot, "OUTPUT", folder):
                 plot.write_distribution_table({("pbbs_cube", 256): job.rows})
             table = (folder / "report/evaluation-distribution.tex").read_text()
-            self.assertIn(r"Cube & 1.00$\times$ & 5.00$\times$ & 0.4 & 0.9\% & 2.50$\times$ & 0.2\%", table)
-            self.assertIn(r"Cube & 1.50$\times$ & 0.3 & 0.21\% & 0.2\%", table)
-            forces[ev.FMM]["worst_p90"] = 0.012
+            self.assertIn(r"Cube & \textbf{5.00}$\times$ & 2.50$\times$ & 0.9\% & 0.2\%", table)
+            measured[ev.FMM]["mean_ms"] = 1
+            measured[ev.FMM]["worst_p90"] = forces[ev.FMM]["worst_p90"] = 0.012
             job.rows.clear()
+            job.rows.append(dict(measured[ev.FMM], record="measurement"))
             job.selections(choices, forces, measured, 8)
             with patch.object(plot, "OUTPUT", folder):
                 plot.write_distribution_table({("pbbs_cube", 256): job.rows})
             table = (folder / "report/evaluation-distribution.tex").read_text()
-            self.assertIn(r"\multicolumn{2}{c}{Over budget}", table)
-            self.assertIn(r"Cube & \multicolumn{4}{c}{Outside matching band}", table)
-            choices["FMM-matched", "barnes-hut"] = None
-            job.rows.clear()
-            job.selections(choices, forces, measured, 8)
-            with patch.object(plot, "OUTPUT", folder):
-                plot.write_distribution_table({("pbbs_cube", 256): job.rows})
-            self.assertIn(r"Cube & \multicolumn{4}{c}{No match}", (folder / "report/evaluation-distribution.tex").read_text())
+            self.assertIn(r"Cube & 5.00$\times$ & \textbf{10.00}$\times$ & 0.9\% & 1.2\%$^{*}$", table)
 
     def test_real_drivers_and_portable_summaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -239,6 +240,18 @@ class EvaluationTests(unittest.TestCase):
                 if experiment == "distribution":
                     self.assertEqual(meta["budgets"], {"1%": 0.01})
                     self.assertEqual(meta["threads"], [team])
+                    with patch.object(plot, "inputs", return_value=[name]):
+                        publication = plot.evaluation_data(work, experiment)
+                    sweep, picks = plot.distribution_sweep_data(work, publication)["pbbs_cube", 256]
+                    self.assertEqual(sum(len(r["times"]) for r in sweep), len(samples))
+                    self.assertEqual({(r["phase"], r["snapshot"]) for r in sweep},
+                                     {(r["phase"], r["snapshot"]) for r in measured})
+                    for purpose, settings in picks.items():
+                        qualified = [r for r in summary if r["purpose"] == purpose and r["status"] == "qualified"]
+                        expected = {(r["solver"], float(r["theta"]) if r["theta"] else None) for r in qualified}
+                        if qualified and purpose == "FMM-matched":
+                            expected.add((ev.FMM.solver, ev.FMM.theta))
+                        self.assertEqual(settings, expected)
                     published = [r for r in trajectories if r["phase"] == "publication"]
                     self.assertTrue(all(int(r["samples"]) == design.distribution[1] for r in published))
                     direct = next(r for r in published if r["solver"] == "direct")
@@ -263,47 +276,23 @@ class EvaluationTests(unittest.TestCase):
                 self.assertIn("pbbs_kuzmin/n256", missing.getvalue())
                 self.assertNotIn("Missing scaling", missing.getvalue())
                 table = (work / "report/evaluation-distribution.tex").read_text()
-                self.assertIn(r"Cube & 1.00$\times$", table)
+                self.assertIn(r"Family & BH & FMM & BH & FMM", table)
                 self.assertIn(r"Kuzmin & \multicolumn{4}{c}{Unmeasured}", table)
                 # Rendering is optional in a standard-library-only installation.
                 if os.environ.get("NBODY_TEST_RENDER") == "1":
                     with patch.object(plot, "OUTPUT", work):
                         self.assertEqual(plot.main(["--evaluation", str(slim), "--only", "force"]), 0)
                         self.assertEqual((work / "report/evaluation-distribution.tex").read_text(), table)
-                    self.assertGreater((work / "evaluation-force.png").stat().st_size, 1000)
-
-    @unittest.skipUnless(os.environ.get("NBODY_TEST_RENDER") == "1", "requires Matplotlib")
-    def test_scaling_plot_single_size_and_crossover(self):
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        def selection(solver, time, purpose="1%", threads=8):
-            return dict(record="selection", purpose=purpose, solver=solver, threads=threads,
-                        mean_ms=time, sd_ms=0.2, status="qualified", strong_speedup=threads / 2)
-
-        data = {("pbbs_cube", 4096): [selection("direct", 2), selection("barnes-hut", 3)]}
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            fig = plot.draw_evaluation_scaling(plt, data)
-            try:
-                fig.canvas.draw()
-                lo, hi = fig.axes[0].get_xlim()
-                self.assertLess(lo, 4096)
-                self.assertGreater(hi, 4096)
-            finally:
-                plt.close(fig)
-        data["pbbs_cube", 10000] = [selection("direct", 5), selection("barnes-hut", 3),
-                                     selection("direct", 20, threads=1), selection("direct", 5, "0.1%")]
-        fig = plot.draw_evaluation_scaling(plt, data)
-        try:
-            caption = fig.texts[0].get_text()
-            self.assertIn("4,096–10,000", caption)
-            self.assertIn("10,000 (Direct)", caption)
-            self.assertIn("unmeasured", caption)
-            self.assertGreater(len(fig.axes[2].lines), 0)
-        finally:
-            plt.close(fig)
+                        self.assertEqual(plot.main(["--evaluation", str(work), "--only", "distribution-sweep"]), 0)
+                    from PIL import Image
+                    for stem in ("evaluation-force", "evaluation-distribution-sweep-cube-n256"):
+                        with Image.open(work / (stem + ".png")) as image:
+                            self.assertEqual(image.format, "PNG")
+                            self.assertEqual(image.width, 4200)
+                            self.assertAlmostEqual(image.info["dpi"][0], 600, places=1)
+                        caption = (work / "report" / (stem + "-caption.tex")).read_text()
+                        self.assertIn("256 bodies", caption)
+                    self.assertFalse(list(work.rglob("*.pdf")))
 
     def test_interrupted_job_has_no_summary(self):
         with tempfile.TemporaryDirectory() as directory:
