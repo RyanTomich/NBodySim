@@ -14,6 +14,6 @@ export LC_ALL=C OMP_DYNAMIC=FALSE OMP_PLACES=cores OMP_PROC_BIND=close
 # Engaging can reject that inherited step constraint despite an available allocation.
 unset GOMP_CPU_AFFINITY SLURM_THREADS_PER_CORE
 printf '%s allocation job=%s host=%s cpus=%s memory_mb=%s binding=cores/close\n' "$(date -u +%FT%TZ)" "$SLURM_JOB_ID" "$(hostname)" "$SLURM_CPUS_PER_TASK" "$SLURM_MEM_PER_NODE"
-exec srun --immediate=60 --mem="${SLURM_MEM_PER_NODE:?Missing allocated memory}" --exact --nodes=1 --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:?Missing Slurm CPU allocation}" \
+exec srun --immediate=60 --mem="${SLURM_MEM_PER_NODE:?Missing allocated memory}" --exact --nodes=1 --ntasks=1 --cpus-per-task=8 \
     --distribution=block:block --cpu-bind=verbose,cores --mem-bind=local --cpu-freq=Performance \
     python3 -u bench/timesteps.py "$@"

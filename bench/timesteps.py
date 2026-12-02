@@ -1,4 +1,4 @@
-"""Run one timestep selection or strong-scaling experiment on a saved input."""
+"""Run one eight-core timestep selection experiment on a saved input."""
 import argparse
 from array import array
 import csv
@@ -26,6 +26,7 @@ FAMILIES = (*ev.DISTRIBUTIONS, "galaxy_merger", "spiral_merger", "synthetic_unif
             "synthetic_close_pairs", "synthetic_unequal_masses")
 DRIVER = ROOT / "build/timestep_bench"
 FORCE = ROOT / "build/nbody_force"
+THREADS = 8
 POLICIES = ("fixed", "dynamic")
 
 
@@ -33,12 +34,8 @@ POLICIES = ("fixed", "dynamic")
 class Design:
     fixed: tuple = (1 / 128, 1 / 256, 1 / 512)
     dynamic: tuple = (0.01, 0.02, 0.04)
-    ref_start: int = 1024
-    ref_limit: int = 16384
-    budget: float = 0.001
-    samples: int = 5
-    threads: int = 8
-    teams: tuple = (1, 4, 8, 16)
+    reference_steps: int = 16384
+    samples: int = 3
 
 
 def body_count(name):
@@ -92,10 +89,10 @@ def endpoint_errors(actual, reference, radius, core):
     return dict(error=rms, p99=ev.percentile(sorted(errors), 0.99), core_rms=core_rms)
 
 
-def trajectory(source, folder, n, solver, policy, step, theta, threads):
+def trajectory(source, folder, n, solver, policy, step, theta):
     # Short relative output path also fits the study's fixed-size output filename.
     args = [DRIVER, source.resolve(), ".", solver, policy, str(step), str(theta or 0)]
-    subprocess.run(args, cwd=folder, env=ev.thread_env(threads), check=True,
+    subprocess.run(args, cwd=folder, env=ev.thread_env(THREADS), check=True,
                    stdout=subprocess.DEVNULL)
     with (folder / "trajectory.csv").open() as f:
         initial, final = csv.DictReader(f)
@@ -121,34 +118,26 @@ def trajectory(source, folder, n, solver, policy, step, theta, threads):
     return rows, dict(seconds=seconds, **counts)
 
 
-def reference(folder, source, bodies, shape, design):
-    previous = None
-    steps = design.ref_start
-    history = []
-    while steps <= design.ref_limit:
-        state = folder / f"ref-{steps}.txt"
-        if not state.exists():
-            print(f"Direct reference: {steps} steps", flush=True)
-            with TemporaryDirectory(dir=folder) as tmp:
-                rows, _ = trajectory(source, Path(tmp), len(bodies), "direct", "fixed",
-                                     1 / steps, None, design.threads)
-                staged = Path(tmp) / "final.txt"
-                with staged.open("w") as out:
-                    print(len(rows), file=out)
-                    for body, row in zip(bodies, rows):
-                        print(body[0], *row, 0, 0, 0, file=out)
-                staged.replace(state)
-        rows = [b[1:7] for b in read_state(state)]
-        delta = None if previous is None else endpoint_errors(rows, previous, *shape)["error"]
-        history.append(dict(steps=steps, difference=delta))
-        if delta is not None and delta <= design.budget / 10:
-            return state, rows, history
-        previous = rows
-        steps *= 2
-    return None, None, history
+def reference(folder, source, bodies, steps):
+    state = folder / f"ref-{steps}.txt"
+    timing = state.with_suffix(".json")
+    if not (state.is_file() and timing.is_file()):
+        print(f"Direct reference: {steps} steps", flush=True)
+        with TemporaryDirectory(dir=folder) as tmp:
+            rows, stats = trajectory(source, Path(tmp), len(bodies), "direct", "fixed", 1 / steps, None)
+            staged = Path(tmp) / "final.txt"
+            with staged.open("w") as out:
+                print(len(rows), file=out)
+                for body, row in zip(bodies, rows):
+                    print(body[0], *row, 0, 0, 0, file=out)
+            staged.replace(state)
+            save(timing, stats)
+    endpoint = read_state(state)
+    validate_bodies(bodies, endpoint)
+    return state, [b[1:7] for b in endpoint], json.loads(timing.read_text())["seconds"]
 
 
-def calibrate(folder, source, final, n, threads):
+def calibrate(folder, source, final, n):
     cache = folder / "calibration.json"
     if cache.exists():
         return json.loads(cache.read_text())
@@ -158,7 +147,7 @@ def calibrate(folder, source, final, n, threads):
 
         def vectors(state, setting):
             subprocess.run([FORCE, state, output, setting.solver, str(setting.theta or 0), "0.002"],
-                           env=ev.thread_env(threads), stdout=subprocess.DEVNULL, check=True)
+                           env=ev.thread_env(THREADS), stdout=subprocess.DEVNULL, check=True)
             return ev.read_vectors(output, n)
 
         states = (source, final)
@@ -182,142 +171,112 @@ def calibrate(folder, source, final, n, threads):
                 if candidate is None or candidate in errors:
                     break
                 measure(candidate)
-        matches = [s for s, e in errors.items() if s.solver == "barnes-hut" and e is not None
-                   and (ev.within_band(e, anchor) or e == anchor == 0)]
-        theta = min(matches, key=lambda s: (abs(errors[s] - anchor), s.theta)).theta if matches else None
+        candidates = [s for s, e in errors.items() if s.solver == "barnes-hut" and e is not None]
+        theta = ev.FMM.theta
+        if anchor is not None and candidates:
+            theta = min(candidates, key=lambda s: (abs(errors[s] - anchor), s.theta)).theta
         result = dict(theta=theta, snapshots=details)
         save(cache, result)
         return result
 
 
-def measure_grid(folder, source, n, truth, shape, settings, teams, design, host):
+def measure_grid(folder, source, n, truth, shape, settings, design, host):
     rows = []
     samples = []
-    if not settings:
-        return rows
-    for team in teams:
-        for rep in range(design.samples + 1):
-            offset = rep % len(settings)
-            for solver, policy, step, theta in settings[offset:] + settings[:offset]:
-                directory = folder / "samples" / f"t{team}" / f"{solver}-{policy}-{step}"
-                directory.mkdir(parents=True, exist_ok=True)
-                record = directory / f"{rep}.json"
-                if not record.exists():
-                    print(f"t{team} {solver} {policy} {step:g} round {rep}", flush=True)
-                    with TemporaryDirectory(dir=directory) as tmp:
-                        xy, stats = trajectory(source, Path(tmp), n, solver, policy, step, theta, team)
-                    save(record, dict(solver=solver, policy=policy, step=step, theta=theta,
-                                      threads=team, round=rep, host=host,
-                                      job=os.getenv("SLURM_JOB_ID"), **stats,
-                                      **endpoint_errors(xy, truth, *shape)))
-                if rep:
-                    samples.append(json.loads(record.read_text()))
-        for solver, policy, step, theta in settings:
-            group = [s for s in samples if (s["threads"], s["solver"], s["policy"], s["step"])
-                     == (team, solver, policy, step)]
-            times = sorted(s["seconds"] for s in group)
-            if min(times) <= 0:
-                raise ValueError("Integration time below study timer resolution")
-            error = max(s["error"] for s in group)
-            rows.append(dict(solver=solver, policy=policy, step=step, theta=theta, threads=team,
-                             seconds=statistics.median(times), q1=ev.percentile(times, .25),
-                             q3=ev.percentile(times, .75), error=error, passes=error <= design.budget,
-                             core_rms=max(s["core_rms"] for s in group), p99=max(s["p99"] for s in group),
-                             updates=statistics.median(s["updates"] for s in group)))
+    for rep in range(design.samples + 1):
+        offset = rep % len(settings)
+        for solver, policy, step, theta in settings[offset:] + settings[:offset]:
+            directory = folder / "samples" / f"t{THREADS}" / f"{solver}-{policy}-{step}"
+            directory.mkdir(parents=True, exist_ok=True)
+            record = directory / f"{rep}.json"
+            if not record.exists():
+                print(f"t{THREADS} {solver} {policy} {step:g} round {rep}", flush=True)
+                with TemporaryDirectory(dir=directory) as tmp:
+                    xy, stats = trajectory(source, Path(tmp), n, solver, policy, step, theta)
+                save(record, dict(solver=solver, policy=policy, step=step, theta=theta,
+                                  threads=THREADS, round=rep, host=host,
+                                  job=os.getenv("SLURM_JOB_ID"), **stats,
+                                  **endpoint_errors(xy, truth, *shape)))
+            if rep:
+                samples.append(json.loads(record.read_text()))
+    for solver, policy, step, theta in settings:
+        group = [s for s in samples if (s["solver"], s["policy"], s["step"])
+                 == (solver, policy, step)]
+        times = sorted(s["seconds"] for s in group)
+        if min(times) <= 0:
+            raise ValueError("Integration time below study timer resolution")
+        error = max(s["error"] for s in group)
+        rows.append(dict(solver=solver, policy=policy, step=step, theta=theta, threads=THREADS,
+                         seconds=statistics.median(times), q1=ev.percentile(times, .25),
+                         q3=ev.percentile(times, .75), error=error,
+                         core_rms=max(s["core_rms"] for s in group), p99=max(s["p99"] for s in group),
+                         updates=statistics.median(s["updates"] for s in group)))
     write_csv(folder / "samples.csv", list(samples[0]), samples)
     return rows
 
 
-def winners(rows, reason, design):
+def fastest_settings(rows, design):
     selected = []
     for solver in ev.SOLVERS:
+        pair = []
         for policy in POLICIES:
-            group = [r for r in rows if r["solver"] == solver and r["policy"] == policy and r["passes"]]
-            if group:
-                row = min(group, key=lambda r: (r["seconds"], r["error"], r["step"]))
-                selected.append(dict(row, status="qualified", coarsest=row["step"] == max(getattr(design, policy))))
-            else:
-                selected.append(dict(solver=solver, policy=policy, status=reason.get(solver, "no passing setting")))
-    for solver in ev.SOLVERS:
-        fixed, dynamic = [r for r in selected if r["solver"] == solver]
-        if fixed["status"] == dynamic["status"] == "qualified":
-            dynamic["fixed_over_dynamic"] = fixed["seconds"] / dynamic["seconds"]
+            group = (r for r in rows if r["solver"] == solver and r["policy"] == policy)
+            row = min(group, key=lambda r: (r["seconds"], r["step"]))
+            pair.append(dict(row, status="fastest", coarsest=row["step"] == max(getattr(design, policy))))
+        fixed, dynamic = pair
+        dynamic["fixed_over_dynamic"] = fixed["seconds"] / dynamic["seconds"]
+        selected.extend(pair)
     return selected
 
 
-def run_input(root, name, phase, design, host):
+def run_input(root, name, design, host):
     source = CATALOG / (name + ".txt")
-    base = root / "input" / name
-    folder = root / phase / name
+    folder = root / "input" / name
     folder.mkdir(parents=True, exist_ok=True)
-    teams = (design.threads,) if phase == "input" else design.teams
-    if host["available_physical_cores"] < max(teams):
-        raise ValueError(f"{phase} requires {max(teams)} physical cores")
+    if host["available_physical_cores"] < THREADS:
+        raise ValueError(f"Timestep jobs require {THREADS} physical cores")
     bodies = read_state(source)
     if len(bodies) != body_count(name):
         raise ValueError(f"Body count mismatch for {name}")
     shape = geometry(bodies)
-    settings = dict(input=name, phase=phase, experiment_id=root.name, design=asdict(design),
+    build = {p.name: p.with_suffix(".build.txt").read_text() for p in (DRIVER, FORCE)}
+    if any("OPENMP=1" not in info.splitlines() for info in build.values()):
+        raise ValueError("Eight-core timestep jobs require OpenMP binaries")
+    settings = dict(input=name, phase="input", experiment_id=root.name, design=asdict(design), threads=THREADS,
                     host=host, half_mass_radius=shape[0], input_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-                    build={p.name: p.with_suffix(".build.txt").read_text() for p in (DRIVER, FORCE)},
+                    build=build,
                     placement={key: os.getenv(key) for key in ("SLURM_JOB_ID", "SLURM_CPUS_PER_TASK",
                                                                "SLURM_CPU_BIND", "OMP_PLACES", "OMP_PROC_BIND")},
                     revision=ev.command_text(["git", "rev-parse", "HEAD"]), eps=.002, horizon=1, recenter=False)
     save(folder / "settings.json", settings)
-    if phase == "input":
-        final, truth, history = reference(base, source, bodies, shape, design)
-        reason = {}
-        grid = []
-        if final is None:
-            reason = dict.fromkeys(ev.SOLVERS, "unconverged reference")
-        else:
-            match = calibrate(base, source, final, len(bodies), design.threads)
-            for solver, theta in (("direct", None), ("barnes-hut", match["theta"]), ("fmm", ev.FMM.theta)):
-                if solver == "barnes-hut" and theta is None:
-                    reason[solver] = "unmatched force accuracy"
-                    continue
-                grid.extend((solver, policy, step, theta) for policy in POLICIES for step in getattr(design, policy))
-        rows = measure_grid(folder, source, len(bodies), truth, shape, grid, teams, design, host["host"])
-        result = dict(reference=final.name if final else None, refinement=history,
-                      selected=winners(rows, reason, design), measurements=rows)
-    else:
-        prerequisite = json.loads((base / "summary.json").read_text())
-        if (prerequisite["experiment_id"], prerequisite["input"], prerequisite["phase"]) != (root.name, name, "input"):
-            raise ValueError("Scaling prerequisite belongs to a different experiment or input")
-        selected = prerequisite["selected"]
-        grid = [(r["solver"], r["policy"], r["step"], r["theta"]) for r in selected if r["status"] == "qualified"]
-        truth = [b[1:7] for b in read_state(base / prerequisite["reference"])] if grid else []
-        # Keep each scaling curve on one node, including after a Slurm requeue.
-        node = folder / host["host"]
-        node.mkdir(exist_ok=True)
-        rows = measure_grid(node, source, len(bodies), truth, shape, grid, teams, design, host["host"])
-        one_core = {(r["solver"], r["policy"]): r["seconds"] for r in rows if r["threads"] == 1}
-        for row in rows:
-            row["speedup"] = one_core[row["solver"], row["policy"]] / row["seconds"]
-        result = dict(reference=prerequisite["reference"], selected=selected, measurements=rows)
-    return dict(input=name, phase=phase, experiment_id=root.name, budget=design.budget, **result)
+    final, truth, seconds = reference(folder, source, bodies, design.reference_steps)
+    calibration = calibrate(folder, source, final, len(bodies))
+    solvers = (("direct", None), ("barnes-hut", calibration["theta"]), ("fmm", ev.FMM.theta))
+    grid = [(solver, policy, step, theta) for solver, theta in solvers
+            for policy in POLICIES for step in getattr(design, policy)]
+    rows = measure_grid(folder, source, len(bodies), truth, shape, grid, design, host["host"])
+    return dict(input=name, phase="input", experiment_id=root.name, reference=final.name,
+                reference_steps=design.reference_steps, reference_seconds=seconds,
+                selected=fastest_settings(rows, design), measurements=rows)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("input", "scaling"))
     parser.add_argument("name", choices=catalog())
     parser.add_argument("--root", required=True, type=Path, help="fingerprinted result directory")
     args = parser.parse_args(argv)
     design = Design()
     root = args.root.resolve()
-    if args.phase == "scaling" and body_count(args.name) not in ev.PARALLEL_SIZES:
-        parser.error("Scaling sizes are 4096, 10000, and 100000")
     if fingerprint(design) != root.name:
         parser.error("Build or experiment inputs changed since submission")
-    folder = root / args.phase / args.name
+    folder = root / "input" / args.name
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (folder / "summary.json").exists():
             print(f"Already complete: {folder}")
             return
-        result = run_input(root, args.name, args.phase, design, ev.host_info())
+        result = run_input(root, args.name, design, ev.host_info())
         if fingerprint(design) != root.name:
             raise ValueError("Build or inputs changed during measurement; resubmit the current build")
         save(folder / "summary.json", result)

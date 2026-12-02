@@ -19,48 +19,35 @@ def active_jobs():
 
 
 def dispatch(args, names, root, active):
-    def submit(phase, name, dependency=None):
-        folder = root / phase / name
+    for name in names:
+        folder = root / "input" / name
         if (folder / "summary.json").is_file():
-            print(f"Complete: {phase} {name}")
-            return None
+            print(f"Complete: input {name}")
+            continue
         suffix = hashlib.sha256(os.fsencode(folder)).hexdigest()[:16]
-        job_name = f"ts-{phase}-{name.replace('/', '-')}-{suffix}"
+        job_name = f"ts-input-{name.replace('/', '-')}-{suffix}"
         if job_name in active:
             print(f"Already queued: {job_name} ({active[job_name]})")
-            return active[job_name]
-        cores = 8 if phase == "input" else 16
+            continue
         limit = args.time or ("24:00:00" if ts.body_count(name) >= 50000 else "04:00:00")
-        cmd = ["sbatch", "--parsable", "--job-name=" + job_name, f"--cpus-per-task={cores}",
+        cmd = ["sbatch", "--parsable", "--job-name=" + job_name, f"--cpus-per-task={ts.THREADS}",
                "--mem=4G", "--time=" + limit]
         if args.partition:
             cmd.append("--partition=" + args.partition)
-        if dependency:
-            cmd.extend(["--dependency=afterok:" + dependency, "--kill-on-invalid-dep=yes"])
-        cmd.extend(["bench/timesteps.sbatch", phase, name, "--root", str(root)])
+        cmd.extend(["bench/timesteps.sbatch", name, "--root", str(root)])
         print(shlex.join(cmd), flush=True)
         if args.dry_run:
-            return f"<{job_name}>"
+            continue
         job = subprocess.check_output(cmd, cwd=ts.ROOT, text=True).strip().split(";")[0]
         if not job.isdigit():
             raise ValueError(f"Unexpected sbatch response: {job}")
-        print(f"Submitted {phase} {name}: {job}", flush=True)
-        return job
-
-    for name in names:
-        if args.action == "scaling" and (root / "scaling" / name / "summary.json").is_file():
-            print(f"Complete: scaling {name}")
-            continue
-        prerequisite = submit("input", name)
-        if args.action == "scaling":
-            submit("scaling", name, prerequisite)
+        print(f"Submitted input {name}: {job}", flush=True)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("input", "pilot", "table", "scaling"))
+    parser.add_argument("action", choices=("input", "pilot", "table"))
     parser.add_argument("input", nargs="?", metavar="FAMILY/nSIZE")
-    parser.add_argument("--all", action="store_true", help="all eligible scaling inputs")
     parser.add_argument("--dry-run", action="store_true", help="print commands without contacting Slurm")
     parser.add_argument("--data", type=Path, default=ts.ROOT / "results/timesteps")
     parser.add_argument("--time", help="Slurm wall-time limit per job")
@@ -73,16 +60,7 @@ def main(argv=None):
         parser.error("input requires a catalog identifier")
     if args.action in ("pilot", "table") and args.input:
         parser.error(f"{args.action} takes no input identifier")
-    if args.all and args.action != "scaling":
-        parser.error("--all applies to scaling")
-    if args.action == "scaling":
-        if bool(args.input) == args.all:
-            parser.error("select one scaling input or --all")
-        names = [n for n in catalog if ts.body_count(n) in ts.ev.PARALLEL_SIZES]
-        if args.input and args.input not in names:
-            parser.error("scaling sizes are 4096, 10000, and 100000")
-    else:
-        names = ts.PILOT if args.action == "pilot" else catalog
+    names = ts.PILOT if args.action == "pilot" else catalog
     if args.input:
         names = [args.input]
     for binary in (ts.DRIVER, ts.FORCE):

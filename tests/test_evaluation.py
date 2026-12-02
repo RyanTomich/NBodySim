@@ -486,10 +486,10 @@ class EvaluationTests(unittest.TestCase):
             self.assertIn("--immediate=60", args)
             self.assertIn("--mem=4096", args)
             self.assertIn("--cpus-per-task=16", args)
-            timestep = ["bash", str(ROOT / "bench/timesteps.sbatch"), "input", "pbbs_plummer/n4096",
+            timestep = ["bash", str(ROOT / "bench/timesteps.sbatch"), "pbbs_plummer/n4096",
                         "--root", "path with spaces"]
             args_ts = subprocess.check_output(timestep, cwd=work, env=env, text=True).splitlines()[1:]
-            self.assertEqual(args_ts[:args_ts.index("python3")], args[:args.index("python3")])
+            self.assertEqual(args_ts[:args_ts.index("python3")], [v.replace("--cpus-per-task=16", "--cpus-per-task=8") for v in args[:args.index("python3")]])
             self.assertEqual(args_ts[args_ts.index("python3"):],
                              ["python3", "-u", "bench/timesteps.py", *timestep[2:]])
             srun.write_text("#!/bin/sh\nexit 42\n")
