@@ -13,3 +13,5 @@ __pycache__/
 /figures/**/*.html
 /figures/parallel-sweep.csv
 /figures/*distribution-errors.csv
+/figures/report/evaluation-distribution.tex
+/figures/report/evaluation-comparison.tex

@@ -28,6 +28,16 @@ def rows(path):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_distribution_catalog_and_publication_settings(self):
+        names = subprocess.check_output([sys.executable, "bench/evaluate.py", "list", "distribution"],
+                                        cwd=ROOT, text=True).splitlines()
+        self.assertEqual(names, [f"pbbs_{family}/n10000" for family in
+                                 ("cube", "ball", "shell", "plummer", "kuzmin")])
+        self.assertTrue(all((ROOT / "gen-scenario/inputs" / (n + ".txt")).is_file() for n in names))
+        design = ev.Design()
+        self.assertEqual((design.steps, design.dt, design.eps, design.pilot_threads, design.distribution),
+                         (64, 0.001, 0.002, 8, (3, 10)))
+
     def test_force_percentiles_and_zero_norm(self):
         direct = [(2, 0, 0)] * 3 + [(0, 0, 0)]
         actual = [(2, 0, 0), (2, 1, 0), (2, 2, 0), (0, 3, 4)]
@@ -59,6 +69,100 @@ class EvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(ev.midpoint(errors, 0.001).theta, 0.15)
         self.assertIsNone(ev.midpoint(errors, 0.03))
 
+    def test_frozen_comparison_and_reports(self):
+        near, fast, outside = [ev.Setting("barnes-hut", a) for a in (0.3, 0.4, 0.6)]
+        errors = {ev.DIRECT: 0, ev.FMM: 0.002, near: 0.002, fast: 0.0021, outside: 0.009}
+        costs = {ev.DIRECT: 12, ev.FMM: 5, near: 3, fast: 2, outside: 1}
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            job = ev.Slice("comparison", "pbbs_cube/n256", ROOT / "gen-scenario/inputs/pbbs_cube/n256.txt",
+                           work, ev.Design(), ev.BUDGETS)
+            def measure(phase, workload, snapshot, threads, setting, repetitions):
+                if phase == "publication":
+                    calibration = json.loads((work / "calibration.json").read_text())
+                    self.assertEqual(calibration["selected_bh_theta"], expected_theta)
+                    self.assertEqual(calibration["status"], "qualified" if expected_theta else "no measured match")
+                row = dict(phase=phase, record="measurement", threads=threads, solver=setting.solver,
+                           theta=setting.theta, mean_ms=costs[setting] * 8 / threads)
+                job.rows.append(row)
+                return row
+
+            def compare():
+                job.rows.clear()
+                pilot = {s: dict(worst_p90=e, worst_p99=e) for s, e in errors.items()}
+                with patch.object(job, "measure", side_effect=measure), patch.object(job, "compare_trajectory"):
+                    ev.run_trajectories(job, pilot, {"mean_ms": costs[ev.DIRECT]}, (8, 1, 4, 16), job.design.scaling)
+                return [r for r in job.rows if r["phase"] == "publication"]
+
+            expected_theta = fast.theta
+            matched = compare()
+            for team in (1, 4, 8, 16):
+                timed = [r for r in matched if r["threads"] == team and r["record"] == "measurement"]
+                self.assertCountEqual([(r["solver"], r["theta"]) for r in timed],
+                                      [("direct", None), ("fmm", 0.5), ("barnes-hut", 0.4)])
+                self.assertTrue(all(r["strong_speedup"] == team for r in timed))
+            errors[ev.FMM] = 0.1
+            expected_theta = None
+            unmatched = compare()
+            data = {(family, n): matched for family in ev.DISTRIBUTIONS for n in ev.SIZES["comparison"]}
+            data["pbbs_shell", 100000] = unmatched
+            with patch.object(plot, "OUTPUT", work):
+                plot.write_comparison_table(data)
+                path = work / "report/evaluation-comparison.tex"
+                table = path.read_text()
+                self.assertEqual(table.count(" & BH " + r"\\"), 24)
+                self.assertIn(r"Cube & 100,000 & 12 & 2 & 5 & 0.4 & 0.21\% & 0.2\% & 0.4 & BH", table)
+                self.assertIn(r"Shell & 100,000 & 12 & --- & 5 & --- & --- & 10\% & --- & No match", table)
+                del data["pbbs_ball", 4096]
+                plot.write_comparison_table(data)
+                self.assertIn(r"Ball & 4,096 & \multicolumn{8}{c}{Unmeasured}", path.read_text())
+            if os.environ.get("NBODY_TEST_RENDER") == "1":
+                import matplotlib.pyplot as plt
+                fig = plot.draw_comparison_scaling(plt, data)
+                try:
+                    self.assertEqual(len(fig.axes), 15)
+                    self.assertEqual(list(fig.axes[0].lines[0].get_ydata()), [1, 4, 8, 16])
+                    self.assertEqual(len(fig.axes[0].lines), 4)
+                    fig.canvas.draw()
+                finally:
+                    plt.close(fig)
+
+    def test_distribution_budget_and_matched_columns(self):
+        budget_bh = ev.Setting("barnes-hut", 0.4)
+        matched_bh = ev.Setting("barnes-hut", 0.3)
+        errors = {ev.DIRECT: 0, ev.FMM: 0.002, budget_bh: 0.009, matched_bh: 0.0021}
+        costs = {ev.DIRECT: 12, ev.FMM: 3, budget_bh: 2, matched_bh: 5}
+        choices = ev.select(errors, costs, ("1%",))
+        self.assertEqual(choices["1%", "barnes-hut"], budget_bh)
+        self.assertEqual(choices["FMM-matched", "barnes-hut"], matched_bh)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            job = ev.Slice("distribution", "pbbs_cube/n256", ROOT / "gen-scenario/inputs/pbbs_cube/n256.txt",
+                           folder, ev.Design(), {"1%": 0.01})
+            forces = {s: {"worst_p90": e, "worst_p99": e} for s, e in errors.items()}
+            measured = {s: dict(forces[s], mean_ms=t, solver=s.solver, theta=s.theta, threads=8)
+                        for s, t in {ev.DIRECT: 10, ev.FMM: 4, budget_bh: 2, matched_bh: 6}.items()}
+            job.selections(choices, forces, measured, 8)
+            with patch.object(plot, "OUTPUT", folder):
+                plot.write_distribution_table({("pbbs_cube", 256): job.rows})
+            table = (folder / "report/evaluation-distribution.tex").read_text()
+            self.assertIn(r"Cube & 1.00$\times$ & 5.00$\times$ & 0.4 & 0.9\% & 2.50$\times$ & 0.2\%", table)
+            self.assertIn(r"Cube & 1.50$\times$ & 0.3 & 0.21\% & 0.2\%", table)
+            forces[ev.FMM]["worst_p90"] = 0.012
+            job.rows.clear()
+            job.selections(choices, forces, measured, 8)
+            with patch.object(plot, "OUTPUT", folder):
+                plot.write_distribution_table({("pbbs_cube", 256): job.rows})
+            table = (folder / "report/evaluation-distribution.tex").read_text()
+            self.assertIn(r"\multicolumn{2}{c}{Over budget}", table)
+            self.assertIn(r"Cube & \multicolumn{4}{c}{Outside matching band}", table)
+            choices["FMM-matched", "barnes-hut"] = None
+            job.rows.clear()
+            job.selections(choices, forces, measured, 8)
+            with patch.object(plot, "OUTPUT", folder):
+                plot.write_distribution_table({("pbbs_cube", 256): job.rows})
+            self.assertIn(r"Cube & \multicolumn{4}{c}{No match}", (folder / "report/evaluation-distribution.tex").read_text())
+
     def test_real_drivers_and_portable_summaries(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -67,13 +171,14 @@ class EvaluationTests(unittest.TestCase):
             team = 2 if openmp else 1
             design = ev.Design(steps=2, pilot_threads=team, thread_counts=tuple(range(1, team + 1)),
                                angles=(0.2, 0.8), refinements=1, pilot=(0, 2),
-                               scaling=(0, 2), force=(0, 2))
+                               scaling=(0, 2), force=(0, 2), distribution=(1, 3))
             name = "pbbs_cube/n256"
             source = ROOT / "gen-scenario/inputs" / (name + ".txt")
             slim = work / "portable"
-            for experiment in ("force", "scaling"):
+            for experiment in ("force", "comparison", "distribution"):
                 args = (experiment, name, work, source, design, {"available_physical_cores": team}, "test")
-                folder = ev.run_slice(*args)
+                with patch.object(ev, "PARALLEL_SIZES", (256,)):
+                    folder = ev.run_slice(*args)
                 with self.assertRaises(FileExistsError):
                     ev.run_slice(*args)
                 meta = json.loads((folder / "settings.json").read_text())
@@ -93,7 +198,7 @@ class EvaluationTests(unittest.TestCase):
                         self.assertTrue((folder / row["snapshot_state"]).is_file())
                         self.assertEqual(float(row["worst_p90"]),
                                          max(float(row["initial_p90"]), float(row["final_p90"])))
-                if experiment == "scaling":
+                if experiment in ("comparison", "distribution"):
                     trajectories = [r for r in measured if r["workload"] == "trajectory"]
                     ks = rows(folder / "raw/ks.csv")
                     for r in trajectories:
@@ -101,25 +206,71 @@ class EvaluationTests(unittest.TestCase):
                             paired = [s for s in ks if s["actual"] == r["output"]]
                             self.assertCountEqual([s["component"] for s in paired], ("x","y","z","ax","ay","az"))
                             self.assertTrue(all(s["reference"] == r["reference"] for s in paired))
-                        if r["phase"] == "publication":
+                        if experiment == "comparison" and r["phase"] == "publication":
                             one = next(s for s in trajectories if s["phase"] == "publication" and
                                        s["threads"] == "1" and s["solver"] == r["solver"] and s["theta"] == r["theta"])
                             self.assertAlmostEqual(float(r["strong_speedup"]), float(one["mean_ms"]) / float(r["mean_ms"]))
+                if experiment == "comparison":
+                    expected_order = [team, 1] if team > 1 else [1]
+                    self.assertEqual(meta["threads"], expected_order)
+                    sample_order = [int(s["threads"]) for s in samples if s["phase"] == "publication"]
+                    self.assertEqual(list(dict.fromkeys(sample_order)), expected_order)
+                    calibration = json.loads((folder / "calibration.json").read_text())
+                    pilot = [r for r in measured if r["phase"] == "pilot"]
+                    self.assertEqual(len(calibration["measurements"]), len(pilot))
+                    for saved, final in zip(calibration["measurements"], pilot):
+                        self.assertEqual(saved["output"], final["output"])
+                        self.assertEqual(saved["worst_p90"], float(final["worst_p90"]))
+                        self.assertEqual(saved["mean_ms"], float(final["mean_ms"]))
+                    self.assertEqual({(r["phase"], int(r["threads"])) for r in measured if r["workload"] == "force"},
+                                     {("pilot", team)})
+                    published = [r for r in trajectories if r["phase"] == "publication"]
+                    matches = [r for r in summary if r["record"] == "selection"]
+                    self.assertEqual(len(matches), len(design.thread_counts))
+                    for match in matches:
+                        timed = [r for r in published if r["threads"] == match["threads"]]
+                        solvers = ["direct", "fmm"]
+                        if match["status"] == "qualified":
+                            solvers.append("barnes-hut")
+                            self.assertTrue(ev.within_band(float(match["worst_p90"]), float(match["partner_p90"])))
+                        else:
+                            self.assertEqual(match["status"], "no measured match")
+                        self.assertCountEqual([r["solver"] for r in timed], solvers)
+                if experiment == "distribution":
+                    self.assertEqual(meta["budgets"], {"1%": 0.01})
+                    self.assertEqual(meta["threads"], [team])
+                    published = [r for r in trajectories if r["phase"] == "publication"]
+                    self.assertTrue(all(int(r["samples"]) == design.distribution[1] for r in published))
+                    direct = next(r for r in published if r["solver"] == "direct")
+                    selections = [r for r in summary if r["record"] == "selection"]
+                    self.assertCountEqual([r["purpose"] for r in selections], ["1%"] * 3 + ["FMM-matched"])
+                    for r in selections:
+                        if r["purpose"] == "1%" and r["status"] == "qualified":
+                            self.assertAlmostEqual(float(r["direct_over_solver"]),
+                                                   float(direct["mean_ms"]) / float(r["mean_ms"]))
+                        else:
+                            self.assertFalse(r["direct_over_solver"])
                 dest = slim / experiment / name
                 dest.mkdir(parents=True)
                 for file in ("settings.json", "summary.csv"):
                     shutil.copyfile(folder / file, dest / file)
-            with patch.dict(ev.SIZES, {"force": (256,), "scaling": (256,)}):
+            with patch.dict(ev.SIZES, {experiment: (256,) for experiment in ev.SIZES}):
                 with contextlib.redirect_stderr(io.StringIO()) as missing:
                     self.assertIn(("pbbs_cube", 256), plot.evaluation_data(slim, "force"))
                 self.assertIn("pbbs_plummer/n256", missing.getvalue())
+                with patch.object(plot, "OUTPUT", work), contextlib.redirect_stderr(io.StringIO()) as missing:
+                    self.assertEqual(plot.main(["--evaluation", str(slim), "--only", "distribution"]), 0)
+                self.assertIn("pbbs_kuzmin/n256", missing.getvalue())
+                self.assertNotIn("Missing scaling", missing.getvalue())
+                table = (work / "report/evaluation-distribution.tex").read_text()
+                self.assertIn(r"Cube & 1.00$\times$", table)
+                self.assertIn(r"Kuzmin & \multicolumn{4}{c}{Unmeasured}", table)
                 # Rendering is optional in a standard-library-only installation.
                 if os.environ.get("NBODY_TEST_RENDER") == "1":
                     with patch.object(plot, "OUTPUT", work):
-                        for args in ([], ["--only", "force"], ["--only", "scaling"]):
-                            self.assertEqual(plot.main(["--evaluation", str(slim), *args]), 0)
-                    for name in ("force", "scaling"):
-                        self.assertGreater((work / f"evaluation-{name}.png").stat().st_size, 1000)
+                        self.assertEqual(plot.main(["--evaluation", str(slim), "--only", "force"]), 0)
+                        self.assertEqual((work / "report/evaluation-distribution.tex").read_text(), table)
+                    self.assertGreater((work / "evaluation-force.png").stat().st_size, 1000)
 
     @unittest.skipUnless(os.environ.get("NBODY_TEST_RENDER") == "1", "requires Matplotlib")
     def test_scaling_plot_single_size_and_crossover(self):
@@ -158,7 +309,7 @@ class EvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = ROOT / "gen-scenario/inputs/pbbs_cube/n256.txt"
-            with patch.object(ev, "force_and_scaling", side_effect=ValueError("driver failed")):
+            with patch.object(ev, "run_experiment", side_effect=ValueError("driver failed")):
                 with self.assertRaisesRegex(ValueError, "driver failed"):
                     ev.run_slice("force", "pbbs_cube/n256", root, source, replace(ev.Design(), pilot_threads=1),
                                  {"available_physical_cores": 1}, "test")
@@ -178,20 +329,61 @@ class EvaluationTests(unittest.TestCase):
             sbatch = work / "sbatch"
             sbatch.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> calls\necho 123\n')
             sbatch.chmod(0o755)
-            command = ["bash", "bench/submit_evaluation.sh", "all", "--data", "path with spaces",
-                       "--time", "24:00:00", "--partition", "test"]
-            completed = subprocess.run(command, cwd=work, check=True, text=True, capture_output=True,
-                                       env={**os.environ, "PATH": str(work) + os.pathsep + os.environ["PATH"]})
-            calls = (work / "calls").read_text().splitlines()
-            for experiment, cores in (("force", 8), ("scaling", 16)):
-                for name in ev.inputs(experiment):
-                    self.assertIn(f"123 {experiment} {name}", completed.stdout.splitlines())
-                    expected = ["--parsable", f"--cpus-per-task={cores}", "--time=24:00:00",
-                                "--partition=test", "bench/evaluate.sbatch", experiment, name,
-                                "--data", "path with spaces"]
-                    self.assertEqual(calls[:len(expected)], expected)
-                    del calls[:len(expected)]
-            self.assertFalse(calls)
+            squeue = work / "squeue"
+            squeue.write_text("#!/bin/sh\ncat queued\n")
+            squeue.chmod(0o755)
+            (work / "queued").touch()
+            data = "path with spaces"
+            fingerprint = ev.evaluation_id(ev.Design())
+            launcher = ["bash", "bench/submit_evaluation.sh"]
+            options = ["--data", data, "--partition", "test"]
+            env = {**os.environ, "PATH": str(work) + os.pathsep + os.environ["PATH"]}
+            for override, short, long in [(None, "60", "240"), ("30:00", "60", "240"),
+                                          ("90", "90", "240"), ("1-00", "1-00", "1-00")]:
+                with self.subTest(override=override):
+                    (work / "calls").write_text("")
+                    args = [*launcher, "all", *options]
+                    if override:
+                        args.extend(["--time", override])
+                    subprocess.run(args, cwd=work, env=env, check=True, capture_output=True)
+                    calls = iter((work / "calls").read_text().splitlines())
+                    for experiment in ("force", "comparison", "distribution"):
+                        for name in ev.inputs(experiment):
+                            self.assertEqual(next(calls), "--parsable")
+                            job_name = next(calls)
+                            self.assertTrue(job_name.startswith(f"--job-name=nbody-{experiment}-"))
+                            cores = max(ev.teams_for(experiment, name, ev.Design()))
+                            limit = long if experiment == "comparison" and name.endswith("/n100000") else short
+                            expected = [f"--cpus-per-task={cores}", "--mem=4G", f"--time={limit}",
+                                        "--partition=test", "bench/evaluate.sbatch", experiment, name,
+                                        "--data", data, "--expect-id", fingerprint]
+                            self.assertEqual([next(calls) for _ in expected], expected)
+                    self.assertIsNone(next(calls, None))
+
+            # Resource changes on resubmission still skip queued and published inputs.
+            force_command = [*launcher, "force", *options, "--time", "24:00:00"]
+            queued_name = (work / "calls").read_text().splitlines()[1].split("=", 1)[1]
+            (work / "queued").write_text(queued_name + "\n")
+            name = ev.inputs("force")[1]
+            folder = work / data / fingerprint / "force" / name
+            folder.mkdir(parents=True)
+            (folder / "summary.csv").touch()
+            settings = dict(evaluation_id=fingerprint, experiment="force", input=name)
+            (folder / "settings.json").write_text(json.dumps(settings))
+            (work / "calls").write_text("")
+            subprocess.run(force_command, cwd=work, env=env, check=True, capture_output=True)
+            self.assertEqual((work / "calls").read_text(), "")
+
+    def test_comparison_grid_and_insufficient_allocation(self):
+        names = ev.inputs("comparison")
+        self.assertEqual(names, [f"pbbs_{family}/n{n}" for family in ("cube", "ball", "shell", "plummer", "kuzmin")
+                                 for n in (1024, 4096, 10000, 50000, 100000)])
+        for name in names:
+            self.assertTrue((ROOT / "gen-scenario/inputs" / (name + ".txt")).is_file())
+            teams = (8,) if name.endswith(("/n1024", "/n50000")) else (8, 1, 4, 16)
+            self.assertEqual(ev.teams_for("comparison", name, ev.Design()), teams)
+        with self.assertRaisesRegex(ValueError, "needs 16 physical cores"):
+            ev.run_slice("comparison", "pbbs_shell/n100000", None, None, ev.Design(), {"available_physical_cores": 8}, "")
 
     def test_worker_forwards_arguments_and_placement(self):
         with tempfile.TemporaryDirectory() as directory:

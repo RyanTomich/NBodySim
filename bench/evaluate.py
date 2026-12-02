@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Run a self-contained force or scaling experiment on one saved PBBS input."""
+"""Run a self-contained evaluation experiment on one saved PBBS input."""
 
 import argparse
 import csv
 from dataclasses import asdict, dataclass
+import fcntl
+import hashlib
 import json
 import math
 import os
@@ -14,13 +16,17 @@ import shlex
 import statistics
 import subprocess
 import sys
+import uuid
 
 from run import (ROOT, archive_input, distribution_errors, read_state, validate_bodies,
                  write_csv, write_json)
 
 
 FAMILIES = ("pbbs_cube", "pbbs_plummer")
-SIZES = {"scaling": (1024, 4096, 10000, 50000, 100000), "force": (10000,)}
+DISTRIBUTIONS = ("pbbs_cube", "pbbs_ball", "pbbs_shell", "pbbs_plummer", "pbbs_kuzmin")
+SIZES = {"comparison": (1024, 4096, 10000, 50000, 100000), "force": (10000,), "distribution": (10000,)}
+PARALLEL_SIZES = (4096, 10000, 100000)
+DEFAULT_DATA = ROOT / "results/evaluation"
 BUDGETS = {"1%": 0.01, "0.1%": 0.001}
 SOLVERS = ("direct", "barnes-hut", "fmm")
 
@@ -37,6 +43,7 @@ class Design:
     pilot: tuple = (1, 3)  # (discarded warmups, measured repetitions)
     force: tuple = (3, 10)
     scaling: tuple = (1, 5)
+    distribution: tuple = (3, 10)
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,43 @@ FMM = Setting("fmm", 0.5)
 
 
 def inputs(experiment):
-    return [f"{family}/n{n}" for family in FAMILIES for n in SIZES[experiment]]
+    families = FAMILIES if experiment == "force" else DISTRIBUTIONS
+    return [f"{family}/n{n}" for family in families for n in SIZES[experiment]]
+
+
+def evaluation_id(design):
+    """Identify the executable workload independently of Slurm and the results path."""
+    paths = {"bench/evaluate.py", "bench/run.py", "bench/evaluate.sbatch"}
+    for binary in ("distribution_bench", "nbody_force"):
+        paths.update((f"build/{binary}", f"build/{binary}.build.txt"))
+    for experiment in SIZES:
+        paths.update(f"gen-scenario/inputs/{name}.txt" for name in inputs(experiment))
+    digests = {}
+    for path in sorted(paths):
+        digest = hashlib.sha256()
+        with (ROOT / path).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digests[path] = digest.hexdigest()
+    identity = json.dumps([asdict(design), digests], sort_keys=True).encode()
+    return hashlib.sha256(identity).hexdigest()
+
+
+def completed(folder, fingerprint, experiment, name):
+    if not (folder / "summary.csv").is_file():
+        return False
+    settings = json.loads((folder / "settings.json").read_text())
+    if (settings.get("evaluation_id"), settings.get("experiment"), settings.get("input")) != (
+            fingerprint, experiment, name):
+        raise ValueError(f"Published result identity mismatch in {folder}")
+    return True
+
+
+def teams_for(experiment, name, design):
+    bodies = int(name.split("/n")[1])
+    if experiment == "comparison" and bodies in PARALLEL_SIZES:
+        return tuple(sorted(design.thread_counts, key=lambda team: team != design.pilot_threads))
+    return (design.pilot_threads,)
 
 
 def percentile(sorted_values, q):
@@ -96,10 +139,10 @@ def eligible(setting, error, purpose, anchor):
     return setting == DIRECT or (error is not None and error <= BUDGETS[purpose])
 
 
-def select(errors, costs):
+def select(errors, costs, budgets=BUDGETS):
     """Freeze each budget winner and the measured BH partner for the FMM anchor."""
     choices = {}
-    for purpose, solvers in [(key, SOLVERS) for key in BUDGETS] + [("FMM-matched", ("barnes-hut",))]:
+    for purpose, solvers in [(key, SOLVERS) for key in budgets] + [("FMM-matched", ("barnes-hut",))]:
         for solver in solvers:
             candidates = [s for s in costs if s.solver == solver
                           and eligible(s, errors[s], purpose, errors[FMM])]
@@ -163,12 +206,13 @@ KEY = ("experiment", "input", "family", "bodies", "phase", "workload", "snapshot
 SUMMARY = KEY + ("record", "purpose", "status", "samples", "mean_ms", "sd_ms", "unit",
                  "qualified_budgets", "within_fmm_band", "p90", "p99", "initial_p90", "final_p90", "worst_p90", "worst_p99",
                  "snapshot_state", "reference", "output", "rebuilds", "strong_speedup", "partner",
-                 "partner_p90", "partner_p99", "bh_over_fmm")
+                 "partner_p90", "partner_p99", "bh_over_fmm", "direct_over_solver")
 
 
 class Slice:
-    def __init__(self, experiment, name, source, folder, design):
+    def __init__(self, experiment, name, source, folder, design, budgets):
         self.experiment = experiment
+        self.budgets = budgets
         self.folder = folder
         self.design = design
         self.initial = folder / "raw/input.txt"
@@ -281,7 +325,10 @@ class Slice:
         for setting in settings:  # Direct must be evaluated first.
             evaluate(setting)
         if phase == "pilot":
-            for target in [*BUDGETS.values(), results[FMM]["worst_p90"]]:
+            targets = [results[FMM]["worst_p90"]]
+            if self.experiment != "comparison":
+                targets = [*self.budgets.values(), *targets]
+            for target in targets:
                 for _ in range(self.design.refinements):
                     candidate = midpoint(error_map(results), target)
                     if candidate is None or candidate in results:
@@ -292,7 +339,7 @@ class Slice:
             if (row["phase"], row["threads"], row["workload"]) == (phase, threads, "force"):
                 setting = Setting(row["solver"], row["theta"])
                 error = row["worst_p90"]
-                row["qualified_budgets"] = "|".join(p for p in BUDGETS if eligible(setting, error, p, anchor))
+                row["qualified_budgets"] = "|".join(p for p in self.budgets if eligible(setting, error, p, anchor))
                 if setting.solver == "barnes-hut" and anchor is not None and anchor > 0:
                     row["within_fmm_band"] = within_band(error, anchor)
         return results
@@ -306,7 +353,7 @@ class Slice:
             row = dict(measured[setting]) if setting is not None else base
             row.update(record="selection", purpose=purpose)
             if setting is None:
-                if threads != self.design.pilot_threads:
+                if self.experiment != "comparison" and threads != self.design.pilot_threads:
                     row["status"] = "unmeasured"
                 else:
                     row["status"] = "no measured match" if matched else "exceeds tolerance"
@@ -320,6 +367,8 @@ class Slice:
                     row.update(partner_p90=errors[FMM], partner_p99=forces[FMM]["worst_p99"])
                 if row["status"] == "qualified":
                     row["bh_over_fmm"] = measured[setting]["mean_ms"] / measured[FMM]["mean_ms"]
+            elif self.experiment == "distribution" and row["status"] == "qualified":
+                row["direct_over_solver"] = measured[DIRECT]["mean_ms"] / row["mean_ms"]
             self.rows.append(row)
 
 
@@ -327,16 +376,20 @@ def error_map(rows):
     return {s: row["worst_p90"] for s, row in rows.items()}
 
 
-def force_and_scaling(job, teams):
+def run_experiment(job, teams):
     d = job.design
     pilot_team = d.pilot_threads
     direct = job.measure("pilot", "trajectory", "", pilot_team, DIRECT, d.pilot)
     settings = [DIRECT, FMM] + [Setting("barnes-hut", angle) for angle in d.angles]
-    pilot = job.snapshots("pilot", pilot_team, settings, direct, d.pilot)
+    # Comparison calibrates accuracy once. Force latencies are a separate exhibit.
+    force_repetitions = (0, 1) if job.experiment == "comparison" else d.pilot
+    pilot = job.snapshots("pilot", pilot_team, settings, direct, force_repetitions)
     if job.experiment == "force":
         run_force(job, pilot, direct)
+    elif job.experiment == "distribution":
+        run_trajectories(job, pilot, direct, teams, d.distribution)
     else:
-        run_scaling(job, pilot, direct, teams)
+        run_trajectories(job, pilot, direct, teams, d.scaling)
 
 
 def run_force(job, pilot, direct):
@@ -346,12 +399,14 @@ def run_force(job, pilot, direct):
     job.selections(choices, fresh, fresh, d.pilot_threads)
 
 
-def run_scaling(job, pilot, direct, teams):
+def run_trajectories(job, pilot, direct, teams, repetitions):
     d = job.design
     errors = error_map(pilot)
+    comparison = job.experiment == "comparison"
+    budgets = () if comparison else job.budgets
     candidates = {s for s, error in errors.items()
-                  if any(eligible(s, error, p, errors[FMM]) for p in (*BUDGETS, "FMM-matched"))}
-    if any(eligible(s, errors[s], "FMM-matched", errors[FMM]) for s in candidates):
+                  if any(eligible(s, error, p, errors[FMM]) for p in (*budgets, "FMM-matched"))}
+    if not comparison and any(eligible(s, errors[s], "FMM-matched", errors[FMM]) for s in candidates):
         candidates.add(FMM)
     trajectories = {DIRECT: direct}
     for setting in pilot:
@@ -361,25 +416,37 @@ def run_scaling(job, pilot, direct, teams):
             trajectories[setting] = row
     for s, row in trajectories.items():
         copy_errors(row, pilot[s])
-    choices = select(errors, {s: row["mean_ms"] for s, row in trajectories.items()})
+    choices = select(errors, {s: row["mean_ms"] for s, row in trajectories.items()}, budgets)
     selected = {s for s in choices.values() if s is not None}
-    if choices["FMM-matched", "barnes-hut"]:
+    if comparison:
+        selected.update((DIRECT, FMM))
+        match = choices["FMM-matched", "barnes-hut"]
+        temporary = job.folder / "calibration.json.tmp"
+        write_json(temporary, dict(job.key, threads=d.pilot_threads, anchor=FMM.label,
+                                   status="qualified" if match else "no measured match",
+                                   selected_bh_theta=match.theta if match else None,
+                                   measurements=job.rows))
+        temporary.replace(job.folder / "calibration.json")
+    elif choices["FMM-matched", "barnes-hut"]:
         selected.add(FMM)
     frozen = [s for s in pilot if s in selected]
-    baseline = {}
+    measured_by_team = {}
     for threads in teams:
         measured = {}
+        measured_by_team[threads] = measured
         for setting in frozen:
-            row = job.measure("publication", "trajectory", "", threads, setting, d.scaling)
+            row = job.measure("publication", "trajectory", "", threads, setting, repetitions)
             measured[setting] = row
             if setting != DIRECT:
                 job.compare_trajectory(row, measured[DIRECT])
-            if threads == 1:
-                baseline[setting] = row["mean_ms"]
-            row["strong_speedup"] = baseline[setting] / row["mean_ms"] if setting in baseline else None
-        forces = job.snapshots("verification", threads, frozen, measured[DIRECT], (0, 1))
+
+    baseline = measured_by_team.get(1)
+    for threads, measured in measured_by_team.items():
+        forces = pilot if comparison else job.snapshots("verification", threads, frozen, measured[DIRECT], (0, 1))
         for s, row in measured.items():
             copy_errors(row, forces[s])
+            if comparison and baseline:
+                row["strong_speedup"] = baseline[s]["mean_ms"] / row["mean_ms"]
         job.selections(choices, forces, measured, threads)
 
 
@@ -389,12 +456,12 @@ def copy_errors(trajectory, force):
         trajectory[field] = force.get(field)
 
 
-def run_slice(experiment, name, root, source, design, host, command):
+def run_slice(experiment, name, root, source, design, host, command, *, folder=None, fingerprint=None):
     available = host["available_physical_cores"]
-    if available < design.pilot_threads:
-        raise ValueError(f"The pilot needs {design.pilot_threads} physical cores, found {available}")
-    teams = ([t for t in design.thread_counts if t <= available]
-             if experiment == "scaling" else [design.pilot_threads])
+    teams = teams_for(experiment, name, design)
+    required = max(design.pilot_threads, *teams)
+    if available < required:
+        raise ValueError(f"{name} needs {required} physical cores, found {available}")
     build = {}
     for binary in ("distribution_bench", "nbody_force"):
         path = ROOT / "build" / binary
@@ -403,18 +470,20 @@ def run_slice(experiment, name, root, source, design, host, command):
             raise ValueError(f"Rebuild {binary} with OPENMP=1")
         build[binary] = {"compile": info, "libraries": command_text(
             ["otool", "-L", str(path)] if sys.platform == "darwin" else ["ldd", str(path)])}
-    folder = root / experiment / name
+    if folder is None:
+        folder = root / experiment / name
     folder.mkdir(parents=True, exist_ok=False)
     print(f"Results: {folder}", flush=True)
+    budgets = {"1%": BUDGETS["1%"]} if experiment == "distribution" else BUDGETS
     write_json(folder / "settings.json", dict(experiment=experiment, input=name, source=str(source),
-               command=command, design=asdict(design), budgets=BUDGETS, match_band=0.10,
+               command=command, evaluation_id=fingerprint, design=asdict(design), budgets=budgets, match_band=0.10,
                threads=teams, build=build, host=host, revision=command_text(["git", "rev-parse", "HEAD"]),
                working_tree=command_text(["git", "status", "--short"]), placement={
                    k: os.environ.get(k) for k in ("OMP_PLACES", "OMP_PROC_BIND", "SLURM_JOB_ID",
                                                   "SLURM_CPU_BIND", "SLURM_CPUS_PER_TASK")}))
-    job = Slice(experiment, name, source, folder, design)
+    job = Slice(experiment, name, source, folder, design, budgets)
     write_csv(folder / "samples.csv", KEY + ("sample", "seconds"), [])
-    force_and_scaling(job, teams)
+    run_experiment(job, teams)
     if job.ks:
         write_csv(folder / "raw/ks.csv", list(job.ks[0]), job.ks)
     temporary = folder / "summary.csv.tmp"
@@ -423,27 +492,84 @@ def run_slice(experiment, name, root, source, design, host, command):
     return folder
 
 
+def run_or_resume(experiment, name, root, design, fingerprint, command):
+    destination = root / fingerprint / experiment / name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file. Removing it could let two workers lock different inodes.
+    with destination.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Already running: {destination}")
+            return
+        if completed(destination, fingerprint, experiment, name):
+            print(f"Already complete: {destination}")
+            return
+        if destination.exists():
+            raise ValueError(f"Unexpected incomplete published directory: {destination}")
+        attempt = destination.parent / ".attempts" / f"{destination.name}-{uuid.uuid4().hex}"
+        source = ROOT / "gen-scenario/inputs" / (name + ".txt")
+        run_slice(experiment, name, root, source, design, host_info(), command,
+                  folder=attempt, fingerprint=fingerprint)
+        # A rebuild or edit while this job ran also invalidates its measurements.
+        if evaluation_id(design) != fingerprint:
+            raise ValueError(f"Evaluation changed during the run. Attempt retained at {attempt}")
+        attempt.rename(destination)
+        print(f"Published: {destination}", flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("list").add_argument("experiment", choices=SIZES)
+    commands.add_parser("id", help="print the evaluation fingerprint for the current build and inputs")
+    experiments = (*SIZES, "scaling")  # Former step-one command.
+    listing = commands.add_parser("list")
+    listing.add_argument("experiment", choices=experiments)
+    listing.add_argument("--with-cpus", action="store_true", help="include the physical cores required per job")
+    listing.add_argument("--for-submission", type=Path, metavar="EVALUATION_ROOT",
+                         help="list unfinished inputs, CPU counts, and job names under a fingerprinted root")
     run = commands.add_parser("run")
-    run.add_argument("experiment", choices=SIZES)
+    run.add_argument("experiment", choices=experiments)
     run.add_argument("input", help="saved input identifier, e.g. pbbs_cube/n10000")
-    run.add_argument("--data", type=Path, required=True, help="shared results root")
+    run.add_argument("--data", type=Path, default=DEFAULT_DATA, help="shared results root (default: results/evaluation)")
+    run.add_argument("--expect-id", help="require the evaluation fingerprint used at submission")
     args = parser.parse_args(argv)
+    design = Design()
+    if args.action == "id":
+        try:
+            print(evaluation_id(design))
+        except OSError as error:
+            parser.exit(1, f"evaluation failed: {error}\n")
+        return
+    if args.experiment == "scaling":
+        args.experiment = "comparison"
     names = inputs(args.experiment)
     if args.action == "list":
-        print("\n".join(names))
+        root = args.for_submission.resolve() if args.for_submission else None
+        for name in names:
+            cores = max(teams_for(args.experiment, name, design))
+            if root is not None:
+                folder = root / args.experiment / name
+                if completed(folder, root.name, args.experiment, name):
+                    print(f"Already complete: {args.experiment} {name}", file=sys.stderr)
+                    continue
+                tag = hashlib.sha256(os.fsencode(folder)).hexdigest()[:24]
+                print(name, cores, f"nbody-{args.experiment}-{name.replace('/', '-')}-{tag}", sep="\t")
+            elif args.with_cpus:
+                print(name, cores, sep="\t")
+            else:
+                print(name)
         return
     if args.input not in names:
         parser.error("unknown input for this experiment; use the list command")
     try:
         root = args.data.resolve()
+        fingerprint = evaluation_id(design)
+        if args.expect_id is not None and fingerprint != args.expect_id:
+            raise ValueError(f"Expected evaluation {args.expect_id}, found {fingerprint}. Resubmit this build.")
         command = shlex.join(["python3", "bench/evaluate.py", "run", args.experiment,
-                              args.input, "--data", str(root)])
-        source = ROOT / "gen-scenario/inputs" / (args.input + ".txt")
-        run_slice(args.experiment, args.input, root, source, Design(), host_info(), command)
+                              args.input, "--data", str(root), "--expect-id", fingerprint])
+        run_or_resume(args.experiment, args.input, root, design, fingerprint, command)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"evaluation failed: {error}\n")
 
