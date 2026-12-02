@@ -470,17 +470,8 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(args_ts[:args_ts.index("python3")], args[:args.index("python3")])
             self.assertEqual(args_ts[args_ts.index("python3"):],
                              ["python3", "-u", "bench/timesteps.py", *timestep[2:]])
-            # The older worker prints Linux topology before launching the mocked step.
-            lscpu = work / "lscpu"
-            lscpu.write_text("#!/bin/sh\necho mock-topology\n")
-            lscpu.chmod(0o755)
             srun.write_text("#!/bin/sh\nexit 42\n")
             self.assertEqual(subprocess.run(command, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 42)
-            older = ["bash", str(ROOT / "bench/engaging_worker.sbatch"), "path with spaces"]
-            env["SLURM_ARRAY_TASK_ID"] = "0"
-            self.assertEqual(subprocess.run(older, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 42)
-            srun.write_text('#!/bin/sh\n[ -z "${SLURM_THREADS_PER_CORE+x}" ] || exit 99\nexit 0\n')
-            self.assertEqual(subprocess.run(older, cwd=work, env=env, stdout=subprocess.DEVNULL).returncode, 0)
             self.assertEqual(args[args.index("python3"):], ["python3", "-u", "bench/evaluate.py",
                                                             "run", *command[2:]])
 

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from run import ROOT, read_state, validate_bodies
+from common import ROOT, read_state, validate_bodies
 
 
 METHODS = (

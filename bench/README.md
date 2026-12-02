@@ -1,4 +1,15 @@
-# Engaging evaluation
+# Benchmarks
+
+| Workflow | Command from the repository root |
+| --- | --- |
+| Fixed-step solver timings | Build with `make build/distribution_bench`, then run `bench/run_distributions.sh [INPUT.txt ...]`. |
+| Compare with REBOUND and ExaFMM-t | Build the optional adapters, then run `python3 bench/compare_external.py INPUT.txt`. See the [external comparison instructions](../gen-scenario/README.md). |
+| Submit the main evaluation | Build with `make OPENMP=1 build/distribution_bench build/nbody_force`, then run `bash bench/submit_evaluation.sh all`. Use `comparison`, `force`, or `distribution` to select one experiment. |
+| Submit timestep experiments | Run `bash bench/submit_timesteps.sh` with a selection from the examples below. |
+
+The Python runners share state parsing, distribution metrics, and result writers in `common.py`.
+
+## Engaging evaluation
 
 Load `gcc/14.3.0` and `miniforge/24.3.0-0` before building or submitting. Workers inherit this environment; do not rebuild while evaluations run.
 

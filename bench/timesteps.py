@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import evaluate as ev
-from run import ROOT, read_state, write_csv
+from common import ROOT, read_state, validate_bodies, write_csv
 
 CATALOG = ROOT / "gen-scenario/inputs"
 PILOT = ("pbbs_plummer/n4096", "pbbs_cube/n4096")
@@ -54,7 +54,7 @@ def catalog():
 
 def fingerprint(design):
     digest = hashlib.sha256(json.dumps(asdict(design), sort_keys=True).encode())
-    paths = [Path(__file__), ROOT / "bench/evaluate.py", ROOT / "bench/run.py",
+    paths = [Path(__file__), ROOT / "bench/evaluate.py", ROOT / "bench/common.py",
              ROOT / "bench/timesteps.sbatch", DRIVER, FORCE,
              DRIVER.with_suffix(".build.txt"), FORCE.with_suffix(".build.txt")]
     for path in paths + [CATALOG / (name + ".txt") for name in catalog()]:

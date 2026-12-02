@@ -43,19 +43,9 @@ CFLAGS ?= -std=c17 -Wall -Wextra -Wpedantic
 override CFLAGS += -O3 -g -fno-omit-frame-pointer -fno-fast-math -UNDEBUG $(LTO_FLAGS)
 LDLIBS += -lm
 
-SOURCES := $(wildcard legacy/*.c)
-LIB_SOURCES := $(filter-out legacy/main.c,$(SOURCES))
-TEST_SOURCES := $(wildcard tests/*.c) $(LIB_SOURCES)
-BENCH_SOURCES := $(wildcard bench/*.c) $(LIB_SOURCES)
-HEADERS := $(wildcard legacy/*.h legacy/generated/*.h tests/*.h bench/*.h)
-
 .PHONY: all test clean print-config
 
 all: build/simulate build/distribution_bench
-
-ifneq ($(wildcard legacy/main.c),)
-all: build/app build/bench
-endif
 
 SIM_SOURCES := src/forces.c src/integrate.c src/online.c
 SIM_CFLAGS = $(filter-out -std=%,$(CFLAGS)) -std=c23 -D_POSIX_C_SOURCE=200809L
@@ -80,52 +70,10 @@ build/distribution_bench: src/benchmark.c $(SIM_SOURCES) src/nbody.h Makefile | 
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
 	$(record_evaluation_build)
 
-build/app: $(SOURCES) $(HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -Ilegacy $(SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $@
-
-# The REBOUND comparison uses the same timer plus the existing untimed team check.
-build/bench_grouped_compare: override CPPFLAGS += -DNBODY_BENCH_OPENMP
-build/bench build/bench_grouped_compare: $(BENCH_SOURCES) $(HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -Ilegacy $(BENCH_SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $@
-
-REBOUND_SRC := third_party/rebound/src
-ifeq ($(shell uname -s),Darwin)
-REBOUND_LIB_ID := -Wl,-install_name,@rpath/librebound.so
-REBOUND_RPATH := @loader_path
-else
-REBOUND_RPATH := $$ORIGIN
-endif
-
-.PHONY: rebound-benchmark
-rebound-benchmark: build/bench_grouped_compare build/bench_rebound
-
-build/librebound.so: $(REBOUND_SRC)/Makefile $(REBOUND_SRC)/Makefile.defs $(wildcard $(REBOUND_SRC)/*.[chs]) Makefile | build
-	$(MAKE) -B -C $(REBOUND_SRC) OPENMP=1 QUADRUPOLE=0 SERVER=0 MPI=0 OPENGL=0 FFTW=0 \
-	    CC="$(CC)" OPT="$(CPPFLAGS) $(CFLAGS) -Wno-strict-prototypes -D_GNU_SOURCE -fPIC $(OMPFLAGS)" \
-	    LIB="$(LDFLAGS) $(LDLIBS) $(OMPLIBS) $(REBOUND_LIB_ID)"
-	cp $(REBOUND_SRC)/librebound.so $@
-
-build/bench_rebound: bench/comparison/rebound_driver.c legacy/io.c legacy/parse.c legacy/state.c $(HEADERS) build/librebound.so
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -DOPENMP -Ilegacy -isystem $(REBOUND_SRC) \
-	    $(filter %.c,$^) -Lbuild -lrebound -Wl,-rpath,'$(REBOUND_RPATH)' $(LDLIBS) $(OPENMP_LIBS) -o $@
-
-# Serial, opt-in per-step observation; ordinary benchmark binaries are unchanged.
-build/bench_steps: $(BENCH_SOURCES) $(HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) -DNBODY_BENCH_STEPS -Ibench -Ilegacy $(BENCH_SOURCES) $(LDLIBS) -o $@
-
-.PHONY: sweep-binary
-sweep-binary: output = "$${SWEEP_BINARY:?Set SWEEP_BINARY to the output path}"
-build/bench_steps_openmp: output = $@
-build/bench_steps_openmp: | build
-sweep-binary build/bench_steps_openmp: $(BENCH_SOURCES) $(HEADERS) Makefile
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -DNBODY_BENCH_STEPS -DNBODY_BENCH_OPENMP -Ibench -Ilegacy $(BENCH_SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $(output)
-
-build/tests: $(TEST_SOURCES) $(HEADERS) Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(CFLAGS) $(OPENMP_FLAGS) -Ilegacy $(TEST_SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $@
-
 build:
 	mkdir -p $@
 
+test: export PYTHONDONTWRITEBYTECODE := 1
 test: all build/nbody_force build/timestep_bench
 	python3 tests/test_timesteps.py
 	python3 tests/test_evaluation.py
@@ -133,22 +81,6 @@ test: all build/nbody_force build/timestep_bench
 	python3 tests/test_distribution_suite.py
 	python3 tests/test_figures.py
 	python3 tests/test_distribution.py
-
-ifneq ($(wildcard legacy/main.c),)
-.PHONY: test-legacy
-test: test-legacy
-test-legacy: build/app build/bench build/tests build/bench_steps
-	./build/tests
-	sh tests/test_cli.sh
-	sh tests/test_bench.sh
-	python3 tests/test_comparison.py
-	python3 tests/test_profile_barnes_hut.py
-	python3 tests/test_solver_sweep.py
-
-ifeq ($(OPENMP),1)
-test-legacy: build/bench_steps_openmp
-endif
-endif
 
 print-config:
 	@printf '%s\n' 'CC=$(CC)' 'LTO=$(LTO)' 'LTO_FLAGS=$(LTO_FLAGS)' \

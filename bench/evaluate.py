@@ -17,7 +17,7 @@ import statistics
 import subprocess
 import sys
 
-from run import (ROOT, archive_input, distribution_errors, read_state, validate_bodies,
+from common import (ROOT, archive_input, distribution_errors, read_state, validate_bodies,
                  write_csv, write_json)
 
 
@@ -66,7 +66,7 @@ def inputs(experiment):
 
 def evaluation_id(design):
     """Identify the executable workload independently of Slurm and the results path."""
-    paths = {"bench/evaluate.py", "bench/run.py", "bench/evaluate.sbatch"}
+    paths = {"bench/evaluate.py", "bench/common.py", "bench/evaluate.sbatch"}
     for binary in ("distribution_bench", "nbody_force"):
         paths.update((f"build/{binary}", f"build/{binary}.build.txt"))
     for experiment in SIZES:
