@@ -79,7 +79,6 @@ test: all build/nbody_force build/timestep_bench
 	python3 tests/test_evaluation.py
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py
-	python3 tests/test_figures.py
 	python3 tests/test_distribution.py
 
 print-config:

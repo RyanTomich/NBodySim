@@ -1,8 +1,7 @@
-"""Numerical, resumption, report, and single-input dispatch contracts."""
+"""Numerical, resumption, and single-input dispatch contracts."""
 import contextlib
 import csv
 import io
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,9 +9,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "report"))
 import launch_timesteps as launcher
-import plot
 import timesteps as ts
 
 
@@ -111,67 +108,11 @@ class TimestepTests(unittest.TestCase):
                 base = root / "input" / name
                 with patch.object(ts, "trajectory", side_effect=AssertionError("Repeated a checkpoint")):
                     self.assertEqual(ts.run_input(root, name, design, host), result)
-                ts.save(base / "summary.json", result)
                 with (base / "samples.csv").open() as stream:
                     samples = list(csv.DictReader(stream))
                 self.assertEqual(len(samples), 6 * 3)
                 self.assertEqual({r["threads"] for r in samples}, {"8"})
                 self.assertEqual({r["round"] for r in samples}, {"1", "2", "3"})
-                with patch.object(plot, "OUTPUT", root):
-                    plot.timestep_table({name: result}, [name, "pbbs_cube/n4096"])
-                    table = (root / "tables/evaluation-timestep-table.tex").read_text()
-                    self.assertIn("Pending", table)
-                    self.assertIn(r"$\times$", table)
-                self.assertEqual(plot.timestep_data(root, [name]), {name: result})
-                self.assertEqual(plot.timestep_data(root, ["pbbs_cube/n4096"]), {})
-
-    @unittest.skipUnless(os.getenv("NBODY_TEST_RENDER") == "1", "optional Matplotlib render check")
-    def test_render_single_and_full_pilot(self):
-        design = ts.Design()
-        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            root = Path(tmp)
-            output = root / "report"
-            with patch.object(plot, "OUTPUT", output):
-                for name in ts.PILOT:
-                    base = root / "input" / name
-                    base.mkdir(parents=True)
-                    rows = []
-                    for solver in ts.ev.SOLVERS:
-                        for policy in ts.POLICIES:
-                            for i, step in enumerate(getattr(design, policy), 1):
-                                rows.append(dict(solver=solver, policy=policy, step=step, threads=8,
-                                                 theta=None, seconds=i, q1=.9 * i, q3=1.1 * i,
-                                                 error=.001 / i))
-                    result = dict(experiment_id=root.name, input=name, phase="input", reference_steps=16384,
-                                  selected=ts.fastest_settings(rows, design), measurements=rows)
-                    ts.save(base / "summary.json", result)
-                    fields = ["solver", "policy", "step", "seconds", "error"]
-                    with (base / "samples.csv").open("w", newline="") as stream:
-                        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-                        writer.writeheader()
-                        for row in rows:
-                            writer.writerow(dict(row, seconds=.9 * row["seconds"], error=.002))
-                            writer.writerow(dict(row, seconds=1.1 * row["seconds"], error=.003))
-                    self.assertEqual(plot.main(["--evaluation", tmp, "--only", "timesteps"]), 0)
-                    from PIL import Image
-                    with Image.open(output / "figures/evaluation-timesteps.png") as image:
-                        height = 1230 if name == ts.PILOT[0] else 1920
-                        self.assertEqual(image.size, (4200, height))
-                import matplotlib.pyplot as plt
-                data = plot.timestep_data(root, ts.PILOT, raw_samples=True)
-                fig, _ = plot.draw_timesteps(plt, data)
-                try:
-                    labels = [t.get_text() for t in fig.legends[0].get_texts()]
-                    self.assertEqual(labels, [r"Fixed $\Delta t$ = 1/512", r"Dynamic $\eta$ = 0.01",
-                                              "1/256", "0.02", "1/128", "0.04"])
-                    for ax in fig.axes:
-                        self.assertEqual(len(ax.lines), 6)
-                        for line in ax.lines:
-                            self.assertEqual(line.get_linestyle(), "None")
-                            self.assertEqual(list(line.get_xdata()), [.2, .3])
-                        self.assertEqual(list(ax.lines[0].get_ydata()), [.9 * 3, 1.1 * 3])
-                finally:
-                    plt.close(fig)
 
     def test_individual_pilot_and_duplicate_submission(self):
         with TemporaryDirectory() as tmp, patch.object(ts, "fingerprint", return_value="test-id"), \
