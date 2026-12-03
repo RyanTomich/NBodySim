@@ -2,7 +2,9 @@
 import contextlib
 import csv
 import io
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,21 @@ import timesteps as ts
 
 
 class TimestepTests(unittest.TestCase):
+    def test_global_study_reads_catalog_and_uses_requested_step(self):
+        repo = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "gen-scenario").symlink_to(repo / "gen-scenario", target_is_directory=True)
+            subprocess.run([repo / "build/simulate", "pbbs_cube/n256", "1", "bh", "global", "128"],
+                           cwd=work, env={**os.environ, "OMP_NUM_THREADS": "1"},
+                           check=True, capture_output=True)
+            with (work / "output/pbbs_cube/n256/bh_global_128.csv").open() as stream:
+                initial, final = csv.DictReader(stream)
+            self.assertEqual(float(initial["t"]), 0)
+            self.assertEqual(float(final["t"]), 1)
+            self.assertEqual(int(final["events"]), 128)
+            self.assertEqual(int(final["updates"]), 128 * 256)
+
     def test_central_errors(self):
         bodies = [[1, -2, 0, 0], [2, 0, 0, 0], [1, 4, 0, 0]]
         radius, core = ts.geometry(bodies)

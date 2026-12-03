@@ -22,6 +22,15 @@ Every checkout includes 98 saved initial states across 14 families in
 bench/run_distributions.sh gen-scenario/inputs/synthetic_disk/n2048_seed42.txt
 ```
 
+To run a single Barnes–Hut study through time 1 with 128 global steps per
+unit time, pass the catalog identifier to the simulator. The run writes its
+snapshot and CSV files under `output/pbbs_cube/n256/`.
+
+```sh
+make build/simulate
+build/simulate pbbs_cube/n256 1 bh global 128
+```
+
 | Family (`inputs/` subfolder) | Body counts | States | Origin |
 | --- | --- | ---: | --- |
 | `pbbs_cube`, `pbbs_shell`, `pbbs_plummer`, `pbbs_ball`, `pbbs_kuzmin` | 256, 1024, 4096, 10000, 50000, 100000 | 30 | Native PBBS distributions with equal masses and total mass 1. |

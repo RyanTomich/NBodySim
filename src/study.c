@@ -9,7 +9,7 @@
 int main(int argc, char **argv) {
   if (argc != 4 && argc != 6) usage();
   static char input[512], output_dir[512], name[64];
-  snprintf(input, sizeof input, "inputs/%s.txt", argv[1]);
+  snprintf(input, sizeof input, "gen-scenario/inputs/%s.txt", argv[1]);
   snprintf(output_dir, sizeof output_dir, "output/%s", argv[1]);
   Params p = default_params();
   p.input = input;
