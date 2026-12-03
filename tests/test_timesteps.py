@@ -2,6 +2,7 @@
 import contextlib
 import csv
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -42,16 +43,31 @@ class TimestepTests(unittest.TestCase):
         self.assertEqual(errors["core_rms"], 0)
         self.assertAlmostEqual(errors["p99"], 1.96)
 
+    def test_swapping_particles_preserves_position_cdfs(self):
+        truth = [(1, 2, 3), (4, 5, 6)]
+        errors = ts.endpoint_errors(truth[::-1], truth, 1, [0])
+        self.assertGreater(errors["error"], 0)
+        self.assertEqual(errors["position_ks_max"], 0)
+
     def test_three_measured_rounds_exclude_warmup_and_check_every_endpoint(self):
-        truth = [(0., 0., 0.)]
-        runs = [([(error, 0., 0.)], dict(seconds=t, updates=1))
-                for t, error in [(100, 1), (3, 0), (2, .002), (1, 0)]]
+        truth = [(0., 0., 0.)] * 3
+        shifted = (0., .002, 0.)
+        runs = [(state, dict(seconds=t, updates=3)) for t, state in
+                [(100, [shifted] * 3), (3, truth), (2, [shifted, *truth[1:]]), (1, truth)]]
         with TemporaryDirectory() as tmp, patch.object(ts, "trajectory", side_effect=runs) as run:
-            rows = ts.measure_grid(Path(tmp), None, 1, truth, (1, [0]),
+            rows = ts.measure_grid(Path(tmp), None, 3, truth, (1, [0]),
                                    [("direct", "fixed", 1 / 128, None)], ts.Design(), "local")
+            checkpoint = json.loads(next(Path(tmp).rglob("2.json")).read_text())
+            with (Path(tmp) / "samples.csv").open() as stream:
+                samples = list(csv.DictReader(stream))
+            for key, expected in (("position_ks_x", 0), ("position_ks_y", 1 / 3),
+                                  ("position_ks_z", 0), ("position_ks_max", 1 / 3)):
+                self.assertEqual(checkpoint[key], expected)
+                self.assertEqual(float(samples[1][key]), expected)
         self.assertEqual(run.call_count, 4)
         self.assertEqual(rows[0]["seconds"], 2)
-        self.assertEqual(rows[0]["error"], .002)
+        self.assertAlmostEqual(rows[0]["error"], .002 / 3**.5)
+        self.assertEqual(rows[0]["position_ks_max"], 1 / 3)
         self.assertNotIn("passes", rows[0])
 
     def test_full_sweep_with_large_endpoint_and_force_differences(self):

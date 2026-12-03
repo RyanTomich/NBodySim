@@ -58,6 +58,13 @@ Each measurement integrates the same input to physical time 1 with softening 0.0
 
 For each input, the runner times one fixed Direct trajectory of 16,384 steps and saves its endpoint at physical time 1. It times all six settings for each of Direct, Barnes–Hut, and FMM. Each sample records its final RMS position difference from that direct endpoint in units of the initial half-mass radius. The summary also reports the 99th-percentile particle difference and the RMS difference for the inner 10% by initial radius. For each solver and policy, the fastest setting is selected by median runtime across all three step settings.
 
+Each timestep sample also records `position_ks_x`, `position_ks_y`, and `position_ks_z`.
+Each value is the largest absolute gap between the sample and reference empirical
+CDFs on that axis, counting particles equally. `position_ks_max` is the largest
+of the three. These distances are integer multiples of `1/N` and are written at
+full floating-point precision. The setting summary reports the largest
+`position_ks_max` across measured repetitions.
+
 FMM uses an opening angle of 0.5. Barnes–Hut uses the tested angle whose worst-snapshot 90th-percentile force difference from Direct is closest to FMM's, measured at the initial and reference endpoints. When that comparison is undefined, Barnes–Hut uses 0.5.
 
 Open the printed directory under `results/timesteps/`. Each completed `input/FAMILY/STATE/` contains the endpoint in `ref-16384.txt`, its integration timing in `ref-16384.json`, the individual timed trajectories in `samples.csv`, and all 18 setting summaries in `summary.json`. The summary includes `reference_steps` and `reference_seconds`. The directory also retains force calibration, per-round checkpoints, and build/host settings. Only a published summary is eligible for plotting. The timestep jobs can be submitted independently of the other Engaging evaluations.

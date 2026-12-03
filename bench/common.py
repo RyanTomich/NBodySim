@@ -68,6 +68,23 @@ DISTRIBUTION_COMPONENTS = (("position", "x", 1), ("position", "y", 2),
                            ("acceleration", "ay", 8), ("acceleration", "az", 9))
 
 
+def ks_distance(actual, reference, column):
+    """Two-sample KS distance for one column of equal-sized, nonempty finite states."""
+    a = sorted(row[column] for row in actual)
+    b = sorted(row[column] for row in reference)
+    count = len(a)
+    i = j = maximum = 0
+    while i < count and j < count:
+        value = min(a[i], b[j])
+        # Both right-continuous CDFs must consume all ties together.
+        while i < count and a[i] == value:
+            i += 1
+        while j < count and b[j] == value:
+            j += 1
+        maximum = max(maximum, abs(i - j))
+    return maximum / count
+
+
 def distribution_errors(actual, reference):
     """Unweighted marginal CDF distances from two final states, ignoring body order."""
     if not actual or len(actual) != len(reference):
@@ -77,22 +94,9 @@ def distribution_errors(actual, reference):
                or row[0] <= 0 for row in state):
             raise ValueError("Distribution comparison requires finite states with positive masses")
     rows = []
-    count = len(actual)
     for field, component, column in DISTRIBUTION_COMPONENTS:
-        a = sorted(row[column] for row in actual)
-        b = sorted(row[column] for row in reference)
-        i = j = maximum = 0
-        while i < count or j < count:
-            value = min(a[i] if i < count else math.inf,
-                        b[j] if j < count else math.inf)
-            # Both right-continuous CDFs must consume all ties together.
-            while i < count and a[i] == value:
-                i += 1
-            while j < count and b[j] == value:
-                j += 1
-            maximum = max(maximum, abs(i - j))
         rows.append({"field": field, "component": component,
-                     "ks_distance": maximum / count})
+                     "ks_distance": ks_distance(actual, reference, column)})
     return rows
 
 

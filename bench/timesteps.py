@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import evaluate as ev
-from common import ROOT, read_state, validate_bodies, write_csv
+from common import ROOT, ks_distance, read_state, validate_bodies, write_csv
 
 CATALOG = ROOT / "gen-scenario/inputs"
 PILOT = ("pbbs_plummer/n4096", "pbbs_cube/n4096")
@@ -86,7 +86,10 @@ def endpoint_errors(actual, reference, radius, core):
     errors = [math.dist(a[:3], b[:3]) / radius for a, b in zip(actual, reference)]
     rms = math.sqrt(statistics.mean(x * x for x in errors))
     core_rms = math.sqrt(statistics.mean(errors[i]**2 for i in core))
-    return dict(error=rms, p99=ev.percentile(sorted(errors), 0.99), core_rms=core_rms)
+    position_ks = {f"position_ks_{axis}": ks_distance(actual, reference, column)
+                   for column, axis in enumerate("xyz")}
+    return dict(error=rms, p99=ev.percentile(sorted(errors), 0.99), core_rms=core_rms,
+                **position_ks, position_ks_max=max(position_ks.values()))
 
 
 def trajectory(source, folder, n, solver, policy, step, theta):
@@ -210,6 +213,7 @@ def measure_grid(folder, source, n, truth, shape, settings, design, host):
                          seconds=statistics.median(times), q1=ev.percentile(times, .25),
                          q3=ev.percentile(times, .75), error=error,
                          core_rms=max(s["core_rms"] for s in group), p99=max(s["p99"] for s in group),
+                         position_ks_max=max(s["position_ks_max"] for s in group),
                          updates=statistics.median(s["updates"] for s in group)))
     write_csv(folder / "samples.csv", list(samples[0]), samples)
     return rows
