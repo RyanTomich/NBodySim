@@ -76,6 +76,7 @@ build:
 test: export PYTHONDONTWRITEBYTECODE := 1
 test: all build/nbody_force build/timestep_bench
 	python3 tests/test_timesteps.py
+	python3 tests/test_rebound.py
 	python3 tests/test_evaluation.py
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py

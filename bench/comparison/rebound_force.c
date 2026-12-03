@@ -43,6 +43,7 @@ int main(int argc, char **argv)
         reb_simulation_add(sim, (struct reb_particle){
             .m = b->mass, .x = b->x[0], .y = b->x[1], .z = b->x[2],
             .vx = b->v[0], .vy = b->v[1], .vz = b->v[2],
+            .ap = &bodies[i],
         });
     }
     const double start = omp_get_wtime();
@@ -56,9 +57,11 @@ int main(int argc, char **argv)
         force_fail("REBOUND did not complete the requested trajectory");
     }
     if (sim->N != (size_t)count) force_fail("REBOUND body count changed");
+    if (steps && fabs(sim->t - steps * dt) > (double)steps * 1e-14 * steps * dt)
+        force_fail("REBOUND did not reach the requested time");
     for (int i = 0; i < count; ++i) {
         const struct reb_particle *p = &sim->particles[i];
-        if (p->m != bodies[i].mass || (!steps &&
+        if (p->ap != &bodies[i] || p->m != bodies[i].mass || (!steps &&
             (p->x != bodies[i].x[0] || p->y != bodies[i].x[1] || p->z != bodies[i].x[2])))
             force_fail("REBOUND body order changed");
         if (steps) {

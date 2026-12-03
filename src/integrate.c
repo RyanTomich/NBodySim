@@ -282,13 +282,15 @@ static void free_workspace(void) {
   free(everyone);
 }
 
-void run(Params p) {
+double run(Params p) {
   params = p;
   per_particle = params.mode == PER_PARTICLE;
   load_particles(params.input);
   tick_time = params.dt_output / (double)TICKS_PER_OUTPUT;
+  const double start = omp_get_wtime();
   allocate_workspace();
   initialize_forces();
+  const double setup_seconds = omp_get_wtime() - start;
   online_init();
   const double energy0 = total_energy();
 
@@ -324,6 +326,7 @@ void run(Params p) {
   fclose(groups_file);
   online_free();
   free_workspace();
+  return setup_seconds + wall;
 }
 
 static void check_final_state(void) {

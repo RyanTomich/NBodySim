@@ -32,6 +32,6 @@ int main(int argc, char **argv)
     double theta = force_theta(argv[6]);
     if (p.method == BH) p.theta_bh = theta;
     if (p.method == FMM) p.theta_fmm = theta;
-    run(p);
+    printf("%.17g\n", run(p));
     return 0;
 }

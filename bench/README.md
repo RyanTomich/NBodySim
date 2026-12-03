@@ -4,10 +4,60 @@
 | --- | --- |
 | Fixed-step solver timings | Build with `make build/distribution_bench`, then run `bench/run_distributions.sh [INPUT.txt ...]`. |
 | Compare with REBOUND and ExaFMM-t | Build the optional adapters, then run `python3 bench/compare_external.py INPUT.txt`. See the [external comparison instructions](../gen-scenario/README.md). |
+| Compare timestep policies with REBOUND at 1% position error | See [Matched-accuracy REBOUND trajectories](#matched-accuracy-rebound-trajectories). |
 | Submit the main evaluation | Build with `make OPENMP=1 build/distribution_bench build/nbody_force`, then run `bash bench/submit_evaluation.sh all`. Use `comparison`, `force`, or `distribution` to select one experiment. |
 | Submit timestep experiments | Run `bash bench/submit_timesteps.sh` with a selection from the examples below. |
 
 The Python runners share state parsing, distribution metrics, and result writers in `common.py`.
+
+## Matched-accuracy REBOUND trajectories
+
+Each eight-core job runs three Barnes–Hut trajectories on the same input and host.
+REBOUND uses its native leapfrog. NBodySim runs both GLOBAL and PER_PARTICLE.
+All three advance to physical time 1 with Plummer softening 0.002. The accuracy
+budget is RMS final position difference from fine-step Direct divided by the
+initial half-mass radius, at most 0.01.
+
+On Engaging, build once from the repository root before submitting.
+
+```sh
+module load gcc/14.3.0 miniforge/24.3.0-0
+git submodule update --init third_party/rebound
+make -B -C third_party/rebound CC=gcc OPENMP=1
+make CC=gcc OPENMP=1 build/timestep_bench build/rebound_force
+sbatch bench/rebound.sbatch   # Cube and Plummer at 4,096 and 10,000 bodies
+```
+
+To submit one size, pass `--array=0-1` for 4,096 bodies or `--array=2-3` for 10,000.
+Both references and the comparison run within the same allocation. To run a
+single input directly or collect completed rows as CSV:
+
+```sh
+python3 bench/rebound.py run pbbs_cube/n4096
+python3 bench/rebound.py summary
+```
+
+By default the runner looks for published timestep endpoints in
+`results/timesteps/*/input/`. Pass `--archive PATH` to select a single
+fingerprinted timestep directory. Missing 8,192- or 16,384-step Direct
+endpoints are computed and cached separately. An RMS change above 0.001
+stops the job before timing. Both endpoint paths, hashes, and the observed
+change are in `reference.json`.
+
+Starting steps and angles come from the saved Cube and Plummer studies.
+A passing pilot tries one coarser step. A miss tries up to two finer steps,
+then half the opening angle. Each method advances its fastest qualifying
+pilot to one warmup and three measured repetitions in rotating order.
+Timing covers initial force setup and integration, excluding file I/O and
+snapshot diagnostics. The summary reports median seconds and maximum
+measured error as a fraction. A method missing every pilot reports its
+closest pilot error and an empty final time. A speedup above one means
+NBodySim was faster than REBOUND at the shared budget.
+
+Each completed input under `results/rebound-matched/` contains `samples.csv`
+and `summary.json`. Pass `--data DIR` to the worker or summary for a separate
+run. The array script forwards both worker options. Retries reuse references
+and restart interrupted timing rounds together on the new host.
 
 ## Engaging evaluation
 

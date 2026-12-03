@@ -92,11 +92,10 @@ def endpoint_errors(actual, reference, radius, core):
                 **position_ks, position_ks_max=max(position_ks.values()))
 
 
-def trajectory(source, folder, n, solver, policy, step, theta):
+def trajectory(source, folder, n, solver, policy, step, theta, *, include_setup=False):
     # Short relative output path also fits the study's fixed-size output filename.
     args = [DRIVER, source.resolve(), ".", solver, policy, str(step), str(theta or 0)]
-    subprocess.run(args, cwd=folder, env=ev.thread_env(THREADS), check=True,
-                   stdout=subprocess.DEVNULL)
+    output = subprocess.check_output(args, cwd=folder, env=ev.thread_env(THREADS), text=True)
     with (folder / "trajectory.csv").open() as f:
         initial, final = csv.DictReader(f)
     if float(initial["t"]) != 0 or float(final["t"]) != 1:
@@ -104,7 +103,7 @@ def trajectory(source, folder, n, solver, policy, step, theta):
     counts = {k: int(final[k]) for k in ("events", "updates", "rebuilds")}
     if policy == "fixed" and counts["updates"] != n * round(1 / step):
         raise ValueError("Incorrect fixed-step update count")
-    seconds = float(final["wall"])
+    seconds = float(output.splitlines()[-1]) if include_setup else float(final["wall"])
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError("Invalid integration time")
     with (folder / "trajectory.snap").open("rb") as f:

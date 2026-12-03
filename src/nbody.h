@@ -67,7 +67,7 @@ extern Params params;
 extern int N;
 extern Particle *particles;
 Params default_params(void);
-void run(Params p);
+double run(Params p);
 void benchmark(Params p, int steps, int samples, int warmups, const char *output);
 
 extern long long n_rebuilds;
