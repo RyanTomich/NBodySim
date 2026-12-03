@@ -77,6 +77,24 @@ class DistributionSuiteTests(unittest.TestCase):
                 for value, expected in zip(actual, states[0]):
                     self.assertAlmostEqual(value, expected, delta=1e-12)
 
+    def test_global_direct_partial_block_on_multiple_threads(self):
+        # Unequal masses exercise both ends of a pair; 65 leaves one source in the last block.
+        rows = (INPUTS / "synthetic_unequal_masses/n256_seed42.txt").read_text().splitlines()[1:66]
+        with tempfile.TemporaryDirectory() as workdir:
+            source = Path(workdir) / "input.txt"
+            source.write_text("65\n" + "\n".join(rows) + "\n")
+            states = []
+            for method, threads, flags in (("barnes-hut", 1, ["0"]), ("n2", 1, []), ("n2", 4, [])):
+                output = Path(workdir) / f"{method}-{threads}.txt"
+                subprocess.run([BINARY, source, "1e-5", "3", "2", "0", "timing", output,
+                                method, "0.002", *flags], check=True, capture_output=True,
+                               env={**os.environ, "OMP_NUM_THREADS": str(threads), "OMP_DYNAMIC": "FALSE"})
+                states.append([float(x) for x in output.read_text().split()])
+            for actual in states[1:]:
+                self.assertEqual(len(actual), len(states[0]))
+                for value, expected in zip(actual, states[0]):
+                    self.assertTrue(math.isclose(value, expected, rel_tol=1e-11, abs_tol=1e-12))
+
     def test_source_solvers_on_saved_input(self):
         source = INPUTS / "pbbs_cube/n256.txt"
         with tempfile.TemporaryDirectory() as workdir:

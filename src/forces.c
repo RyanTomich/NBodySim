@@ -301,8 +301,9 @@ typedef struct {
 // Geometry shared by both endpoints. r and u point from target to source.
 static inline PlummerPair plummer_pair(const double *r, const double *u) {
   const double inv_r2 = 1 / (dot3(r, r) + eps2), inv_r = sqrt(inv_r2);
-  const double radial = 3 * dot3(r, u) * inv_r2;
   PlummerPair pair = {.inv_r = inv_r, .inv_r3 = inv_r * inv_r2};
+  if (!u) return pair;
+  const double radial = 3 * dot3(r, u) * inv_r2;
   for (int k = 0; k < 3; ++k) pair.jerk_direction[k] = u[k] - radial * r[k];
   return pair;
 }
@@ -637,8 +638,9 @@ static inline void direct_single(int target, double dt, Force *f) {
 static constexpr int DIRECT_BLOCK_SIZE = 64;
 
 // Pack a source block for this worker's target rows; SIMD lanes span sources.
-static inline void direct_block(int n, const int *ids, int begin, bool paired, double dt,
-                                int first_target, int target_stride, Force *local) {
+[[gnu::always_inline]] static inline void direct_block(int n, const int *ids, int begin,
+    bool paired, bool need_jerk, double dt, int first_target, int target_stride, Force *local)
+{
   const int limit = paired ? n : N;
   double x[3][DIRECT_BLOCK_SIZE], v[3][DIRECT_BLOCK_SIZE], mass[DIRECT_BLOCK_SIZE];
   double reaction_a[3][DIRECT_BLOCK_SIZE] = {}, reaction_j[3][DIRECT_BLOCK_SIZE] = {};
@@ -648,8 +650,8 @@ static inline void direct_block(int n, const int *ids, int begin, bool paired, d
     if (!paired && active_in_tree[i]) continue;
     const Particle *p = paired ? &particles[ids[i]] : NULL;
     for (int k = 0; k < 3; ++k) {
-      v[k][count] = paired ? p->v[k] : line_v[3 * i + k];
-      x[k][count] = paired ? p->x[k] : line_x[3 * i + k] + dt * v[k][count];
+      x[k][count] = paired ? p->x[k] : line_x[3 * i + k] + dt * line_v[3 * i + k];
+      if (need_jerk) v[k][count] = paired ? p->v[k] : line_v[3 * i + k];
     }
     mass[count] = paired ? p->m : line_m[i];
     ++count;
@@ -666,24 +668,24 @@ static inline void direct_block(int n, const int *ids, int begin, bool paired, d
       double r[3], u[3];
       for (int k = 0; k < 3; ++k) {
         r[k] = x[k][j] - p->x[k];
-        u[k] = v[k][j] - p->v[k];
+        if (need_jerk) u[k] = v[k][j] - p->v[k];
       }
-      const PlummerPair pair = plummer_pair(r, u);
+      const PlummerPair pair = plummer_pair(r, need_jerk ? u : NULL);
       const double scale = mass[j] * pair.inv_r3;
       add_scaled3(a, scale, r);
-      if (with_jerk) add_scaled3(jerk, scale, pair.jerk_direction);
+      if (need_jerk) add_scaled3(jerk, scale, pair.jerk_direction);
       pot -= mass[j] * pair.inv_r;
       if (paired) {
         const double reaction_scale = p->m * pair.inv_r3;
         for (int k = 0; k < 3; ++k) {
           reaction_a[k][j] -= reaction_scale * r[k];
-          if (with_jerk) reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
+          if (need_jerk) reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
         }
         reaction_p[j] -= p->m * pair.inv_r;
       }
     }
     add_scaled3(local[i].acc, 1, a);
-    add_scaled3(local[i].jerk, 1, jerk);
+    if (need_jerk) add_scaled3(local[i].jerk, 1, jerk);
     local[i].pot += pot;
   }
   if (!paired) return;
@@ -691,7 +693,7 @@ static inline void direct_block(int n, const int *ids, int begin, bool paired, d
     Force *f = &local[begin + j];
     for (int k = 0; k < 3; ++k) {
       f->acc[k] += reaction_a[k][j];
-      f->jerk[k] += reaction_j[k][j];
+      if (need_jerk) f->jerk[k] += reaction_j[k][j];
     }
     f->pot += reaction_p[j];
   }
@@ -725,13 +727,24 @@ void exact_forces(int n, const int *ids, double t, Force *out) {
     memset(local, 0, n * sizeof *local);
     // A paired target row belongs to the same worker across all source blocks.
     if (worker < n - 1) {
-      for (int b = 0; b < (n - 1) / DIRECT_BLOCK_SIZE + 1; ++b)
-        direct_block(n, ids, b * DIRECT_BLOCK_SIZE, true, dt, worker, team, local);
+      for (int b = 0; b < (n - 1) / DIRECT_BLOCK_SIZE + 1; ++b) {
+        const int begin = b * DIRECT_BLOCK_SIZE;
+        // Literal mode arguments specialize the SIMD loop before entering a block.
+        if (with_jerk)
+          direct_block(n, ids, begin, true, true, dt, worker, team, local);
+        else
+          direct_block(n, ids, begin, true, false, dt, worker, team, local);
+      }
     }
     if (n < N) {
 #pragma omp for schedule(static) nowait
-      for (int b = 0; b < (N - 1) / DIRECT_BLOCK_SIZE + 1; ++b)
-        direct_block(n, ids, b * DIRECT_BLOCK_SIZE, false, dt, 0, 1, local);
+      for (int b = 0; b < (N - 1) / DIRECT_BLOCK_SIZE + 1; ++b) {
+        const int begin = b * DIRECT_BLOCK_SIZE;
+        if (with_jerk)
+          direct_block(n, ids, begin, false, true, dt, 0, 1, local);
+        else
+          direct_block(n, ids, begin, false, false, dt, 0, 1, local);
+      }
     }
     if (team > 1) {
       // Finish both pair passes before reading other workers' sums or clearing flags.
@@ -742,7 +755,7 @@ void exact_forces(int n, const int *ids, double t, Force *out) {
         for (int w = 0; w < team; ++w) {
           const Force *part = &direct_sums[(size_t)w * n + j];
           add_scaled3(f.acc, 1, part->acc);
-          add_scaled3(f.jerk, 1, part->jerk);
+          if (with_jerk) add_scaled3(f.jerk, 1, part->jerk);
           f.pot += part->pot;
         }
         out[j] = f;
