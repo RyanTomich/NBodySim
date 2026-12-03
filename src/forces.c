@@ -39,7 +39,7 @@ typedef struct {
 static Cell *cells;
 static FmmCell *fmm_cells;
 static int n_cells, cell_capacity, fmm_capacity;
-static bool lists_stale;
+static bool lists_stale, with_jerk;
 static double t_build, eps2, theta2;
 static int *tree_order, *place_in_tree, *leaf_of;
 static int *bh_slots, *bh_leaves;
@@ -60,6 +60,7 @@ void forces_init(void) {
   line_v = malloc(sizeof(double) * 3 * N);
   line_m = malloc(sizeof(double) * N);
   eps2 = params.eps * params.eps;
+  with_jerk = params.mode == PER_PARTICLE;
   theta2 = params.theta_bh * params.theta_bh;
   n_rebuilds = 0;
 }
@@ -322,9 +323,11 @@ static void sum_lines(const double *y, const double *w, int q_begin, int q_end, 
     ax += scale * r[0];
     ay += scale * r[1];
     az += scale * r[2];
-    jx += scale * pair.jerk_direction[0];
-    jy += scale * pair.jerk_direction[1];
-    jz += scale * pair.jerk_direction[2];
+    if (with_jerk) {
+      jx += scale * pair.jerk_direction[0];
+      jy += scale * pair.jerk_direction[1];
+      jz += scale * pair.jerk_direction[2];
+    }
     pot -= line_m[q] * pair.inv_r;
   }
   f->acc[0] += ax;
@@ -381,13 +384,14 @@ static void evaluate_local(const double *L, const double *dL, const double *r, c
       double L3r = 0;
       for (int k = 0; k < 3; ++k) L3r += L[13 + 9 * i + 3 * j + k] * r[k];
       L2r[i] += L[4 + 3 * i + j] * r[j];
-      dL2r[i] += dL[4 + 3 * i + j] * r[j];
       L3rr[i] += L3r * r[j];
+      if (!with_jerk) continue;
+      dL2r[i] += dL[4 + 3 * i + j] * r[j];
       gradient_w[i] += (L[4 + 3 * i + j] + L3r) * w[j];
     }
   for (int i = 0; i < 3; ++i) {
     f->acc[i] += L[1 + i] + L2r[i] + 0.5 * L3rr[i];
-    f->jerk[i] += dL[1 + i] + dL2r[i] + gradient_w[i];
+    if (with_jerk) f->jerk[i] += dL[1 + i] + dL2r[i] + gradient_w[i];
   }
   f->pot -= L[0] + dot3(r, L + 1) + 0.5 * dot3(r, L2r) + dot3(r, L3rr) / 6;
 }
@@ -404,6 +408,7 @@ static inline void add_point_moments(const double *y, const double *w, const Cel
   multipole_to_local(L, y, c->center, M, D, S, 1);
   add_scaled3(f->acc, 1, L + 1);
   f->pot -= L[0];
+  if (!with_jerk) return;
   for (int k = 0; k < 3; ++k) {
     r[k] = c->center[k] + D[k] / M - y[k];
     u[k] = dD[k] / M - w[k];
@@ -483,7 +488,7 @@ static void prepare_local_expansions(int n, const int *ids, double dt) {
       double D[3], S[9], dD[3], dS[9];
       moments_at(&b->moments, dt, D, S, dD, dS);
       multipole_to_local(a->local, center, b->center, b->moments.mass, D, S, 3);
-      multipole_to_local(a->local_rate, center, b->center, 0, dD, dS, 2);
+      if (with_jerk) multipole_to_local(a->local_rate, center, b->center, 0, dD, dS, 2);
     }
   }
 }
@@ -613,9 +618,11 @@ static inline void direct_single(int target, double dt, Force *f) {
     ax += scale * r[0];
     ay += scale * r[1];
     az += scale * r[2];
-    jx += scale * pair.jerk_direction[0];
-    jy += scale * pair.jerk_direction[1];
-    jz += scale * pair.jerk_direction[2];
+    if (with_jerk) {
+      jx += scale * pair.jerk_direction[0];
+      jy += scale * pair.jerk_direction[1];
+      jz += scale * pair.jerk_direction[2];
+    }
     pot -= line_m[q] * pair.inv_r;
   }
   f->acc[0] += ax;
@@ -664,13 +671,13 @@ static inline void direct_block(int n, const int *ids, int begin, bool paired, d
       const PlummerPair pair = plummer_pair(r, u);
       const double scale = mass[j] * pair.inv_r3;
       add_scaled3(a, scale, r);
-      add_scaled3(jerk, scale, pair.jerk_direction);
+      if (with_jerk) add_scaled3(jerk, scale, pair.jerk_direction);
       pot -= mass[j] * pair.inv_r;
       if (paired) {
         const double reaction_scale = p->m * pair.inv_r3;
         for (int k = 0; k < 3; ++k) {
           reaction_a[k][j] -= reaction_scale * r[k];
-          reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
+          if (with_jerk) reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
         }
         reaction_p[j] -= p->m * pair.inv_r;
       }

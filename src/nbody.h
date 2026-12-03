@@ -79,7 +79,7 @@ void update_tree_after_kicks(const int *kicked, int n, double t);
 void compute_forces(int n, const int *ids, double t, Force *out);
 void exact_forces(int n, const int *ids, double t, Force *out);
 
-void online_init(const Force *exact);
+void online_init(void);
 void online_free(void);
 void record_step_error(int i, const double *dx, const double *dv);
 double online_end_of_interval(double t, FILE *groups_file);
@@ -108,9 +108,5 @@ static inline void *reserve(void *array, int *capacity, int n, size_t size) {
 static inline int compare_doubles(const void *a, const void *b) {
   const double p = *(const double *)a, q = *(const double *)b;
   return (p > q) - (p < q);
-}
-static inline double median_of(double *a, int n) {
-  qsort(a, n, sizeof(double), compare_doubles);
-  return n ? a[n / 2] : 0;
 }
 #endif
