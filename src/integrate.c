@@ -6,7 +6,7 @@ int N;
 Particle *particles;
 
 static double tick_time;
-static bool per_particle, track_errors;
+static bool per_particle;
 static long long n_events, n_updates;
 
 typedef struct {
@@ -115,7 +115,7 @@ static void finish_step(int i, const Force *f, double t, double h) {
   memcpy(p->jerk, f->jerk, sizeof f->jerk);
   p->t_acc = t;
   p->pot = f->pot;
-  if (track_errors) record_step_error(i, dx, dv);
+  if (per_particle) record_step_error(i, dx, dv);
 }
 
 static void join_group(int i, long long end_tick) {
@@ -165,7 +165,7 @@ static void integrate_interval(long long now, long long sync) {
       if (now >= sync) break;
     }
 
-    if (per_particle || track_errors) {
+    if (per_particle) {
       if (first) {
         memset(work_per_level, 0, sizeof work_per_level);
         work_total = 0;
@@ -213,12 +213,12 @@ static void integrate_interval(long long now, long long sync) {
   }
 }
 
-static void write_snapshot(FILE *file, double t, const Force *exact) {
+static void write_snapshot(FILE *file, double t) {
   double *frame = malloc(sizeof *frame * 9 * N);
   for (int i = 0; i < N; ++i) {
     memcpy(frame + 3 * i, particles[i].x, sizeof particles[i].x);
     memcpy(frame + 3 * N + 3 * i, particles[i].v, sizeof particles[i].v);
-    frame[6 * N + i] = exact[i].pot;
+    frame[6 * N + i] = particles[i].pot;
     frame[7 * N + i] = particles[i].natural_step;
     frame[8 * N + i] = particles[i].stratum;
   }
@@ -227,22 +227,10 @@ static void write_snapshot(FILE *file, double t, const Force *exact) {
   free(frame);
 }
 
-static double median_force_error(const Force *exact) {
-  double *relative_error = malloc(sizeof *relative_error * N);
-  for (int i = 0; i < N; ++i) {
-    double difference[3];
-    sub3(particles[i].acc, exact[i].acc, difference);
-    relative_error[i] = norm3(difference) / norm3(exact[i].acc);
-  }
-  const double median = median_of(relative_error, N);
-  free(relative_error);
-  return median;
-}
-
-static double total_energy(const Force *exact) {
+static double total_energy(void) {
   double E = 0;
   for (int i = 0; i < N; ++i)
-    E += 0.5 * particles[i].m * (dot3(particles[i].v, particles[i].v) + exact[i].pot);
+    E += 0.5 * particles[i].m * (dot3(particles[i].v, particles[i].v) + particles[i].pot);
   return E;
 }
 
@@ -297,24 +285,20 @@ static void free_workspace(void) {
 void run(Params p) {
   params = p;
   per_particle = params.mode == PER_PARTICLE;
-  track_errors = true;
   load_particles(params.input);
-  Force *exact = malloc(sizeof *exact * N);
-  if (!exact) fail("allocate reference forces for", params.input);
   tick_time = params.dt_output / (double)TICKS_PER_OUTPUT;
   allocate_workspace();
   initialize_forces();
-  exact_forces(N, everyone, 0, exact);
-  online_init(exact);
-  const double energy0 = total_energy(exact), initial_force_error = median_force_error(exact);
+  online_init();
+  const double energy0 = total_energy();
 
   make_directories(params.output_dir);
   FILE *snap_file = open_output(".snap", "wb"), *cost_file = open_output(".csv", "w");
   FILE *groups_file = open_output("_groups.csv", "w");
   fwrite(&N, sizeof N, 1, snap_file);
-  write_snapshot(snap_file, 0, exact);
-  fprintf(cost_file, "t,events,updates,rebuilds,wall,dE,ferr,eta\n0,0,0,0,0,0,%.3e,%.4g\n",
-          initial_force_error, params.step_accuracy);
+  write_snapshot(snap_file, 0);
+  fprintf(cost_file, "t,events,updates,rebuilds,wall,dE,eta\n0,0,0,0,0,0,%.4g\n",
+          params.step_accuracy);
   write_groups_header(groups_file);
 
   double wall = 0;
@@ -322,26 +306,23 @@ void run(Params p) {
     const double wall_start = omp_get_wtime(), t = output * params.dt_output;
     integrate_interval((output - 1) * TICKS_PER_OUTPUT, output * TICKS_PER_OUTPUT);
     wall += omp_get_wtime() - wall_start;
-    exact_forces(N, everyone, t, exact);
     const double predicted_end = online_end_of_interval(t, groups_file);
-    write_snapshot(snap_file, t, exact);
-    fprintf(cost_file, "%.5f,%lld,%lld,%lld,%.4f,%.4e,%.3e,%.4g\n", t, n_events, n_updates,
-            n_rebuilds, wall, (total_energy(exact) - energy0) / fabs(energy0),
-            median_force_error(exact), params.step_accuracy);
+    write_snapshot(snap_file, t);
+    fprintf(cost_file, "%.5f,%lld,%lld,%lld,%.4f,%.4e,%.4g\n", t, n_events, n_updates, n_rebuilds,
+            wall, (total_energy() - energy0) / fabs(energy0), params.step_accuracy);
     if (params.online_target > 0 && per_particle)
       params.step_accuracy *=
           fmin(1.25, fmax(0.5, sqrt(params.online_target / fmax(predicted_end, 1e-9))));
     fflush(cost_file);
     fflush(groups_file);
   }
-  printf("%-22s wall %7.2f s  events %8lld  updates/N %7.1f  rebuilds %5lld  force error %.1e\n",
-         params.name, wall, n_events, (double)n_updates / N, n_rebuilds, initial_force_error);
+  printf("%-22s wall %7.2f s  events %8lld  updates/N %7.1f  rebuilds %5lld\n", params.name, wall,
+         n_events, (double)n_updates / N, n_rebuilds);
   fflush(stdout);
   fclose(snap_file);
   fclose(cost_file);
   fclose(groups_file);
   online_free();
-  free(exact);
   free_workspace();
 }
 
@@ -371,7 +352,7 @@ static void write_final_state(const char *path) {
 
 void benchmark(Params p, int steps, int samples, int warmups, const char *output) {
   params = p;
-  per_particle = track_errors = false;
+  per_particle = false;
   load_particles(params.input);
   Particle *initial = malloc(sizeof *initial * N);
   if (!initial) fail("allocate reset state for", params.input);
