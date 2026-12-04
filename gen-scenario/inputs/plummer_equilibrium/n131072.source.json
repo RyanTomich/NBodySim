@@ -1,0 +1,9 @@
+{
+  "bodies": 131072,
+  "seed": 42,
+  "total_mass": 1.0,
+  "distribution": "plummer_equilibrium",
+  "generator": "gen-scenario/make_evolution_inputs.py",
+  "model": "Plummer sphere, b = 1, truncated at 20 b",
+  "velocity": "equilibrium distribution function (Aarseth, Henon & Wielen 1974)"
+}

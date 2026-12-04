@@ -1,0 +1,9 @@
+{
+  "bodies": 262144,
+  "seed": 42,
+  "total_mass": 1.0,
+  "distribution": "hernquist_sphere",
+  "generator": "gen-scenario/make_evolution_inputs.py",
+  "model": "Hernquist sphere, a = 1, truncated at 100 a",
+  "velocity": "isotropic distribution function (Hernquist 1990)"
+}

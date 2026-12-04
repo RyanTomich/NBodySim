@@ -1,0 +1,59 @@
+{
+  "bodies": 65536,
+  "seed": 42,
+  "total_mass": 1.9999999999999998,
+  "distribution": "spiral_galaxy_merger",
+  "generator": "gen-scenario/make_evolution_inputs.py",
+  "model": "recipe of the catalog's spiral_merger/n4096 (Plummer bulge and halo, exponential disk with two logarithmic arms), measured from that file; approximate Jeans velocities, bulge and halo scaled to virial equilibrium per galaxy; not a certified equilibrium",
+  "components": {
+    "disk": {
+      "mass": 0.18,
+      "scale": 0.6,
+      "cut": 3,
+      "z_rms": 0.034,
+      "arm_phase_per_lnR": 2.3,
+      "arm_spread": 0.55,
+      "toomre_q": 1.65,
+      "particle_fraction": 0.625
+    },
+    "bulge": {
+      "mass": 0.22,
+      "plummer_scale": 0.18,
+      "cut": 1.45,
+      "particle_fraction": 0.125
+    },
+    "halo": {
+      "mass": 0.6,
+      "plummer_scale": 1.4,
+      "cut": 6.5,
+      "particle_fraction": 0.25
+    }
+  },
+  "orbit": {
+    "centres": [
+      [
+        -4,
+        0,
+        0
+      ],
+      [
+        4,
+        0,
+        0
+      ]
+    ],
+    "velocities": [
+      [
+        0.198,
+        0.074,
+        0
+      ],
+      [
+        -0.198,
+        -0.074,
+        0
+      ]
+    ],
+    "second_disk_tilt_about_x_degrees": 20
+  }
+}
