@@ -47,13 +47,13 @@ LDLIBS += -lm
 
 all: build/simulate build/distribution_bench
 
-SIM_SOURCES := src/forces.c src/integrate.c src/online.c
+SIM_SOURCES := src/forces.c src/integrate.c
 SIM_CFLAGS = $(filter-out -std=%,$(CFLAGS)) -std=c23 -D_POSIX_C_SOURCE=200809L
 ifeq ($(OPENMP),0)
 SIM_CFLAGS += -Wno-unknown-pragmas
 endif
 
-build/simulate: src/study.c $(SIM_SOURCES) src/nbody.h Makefile | build
+build/simulate: src/main.c $(SIM_SOURCES) src/nbody.h Makefile | build
 	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
 
 # Record the compiler and effective flags at build time for evaluation jobs.
@@ -63,11 +63,11 @@ define record_evaluation_build
 endef
 
 build/timestep_bench: bench/timesteps/driver.c bench/comparison/force_io.h $(SIM_SOURCES) src/nbody.h Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) -Isrc -Ibench/comparison $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) -Isrc -Ibench/comparison $< src/forces.c $(LDLIBS) $(OPENMP_LIBS) -o $@
 	$(record_evaluation_build)
 
-build/distribution_bench: src/benchmark.c $(SIM_SOURCES) src/nbody.h Makefile | build
-	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $(filter %.c,$^) $(LDLIBS) $(OPENMP_LIBS) -o $@
+build/distribution_bench: bench/distribution.c src/benchmark.c $(SIM_SOURCES) src/nbody.h Makefile | build
+	$(CC) $(CPPFLAGS) $(LDFLAGS) $(SIM_CFLAGS) $(OPENMP_FLAGS) $< $(SIM_SOURCES) $(LDLIBS) $(OPENMP_LIBS) -o $@
 	$(record_evaluation_build)
 
 build:

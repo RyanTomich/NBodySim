@@ -17,6 +17,22 @@ import timesteps as ts
 
 
 class TimestepTests(unittest.TestCase):
+    def test_fixed_trajectory_matches_distribution_bench_in_input_frame(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "input.txt"
+            source.write_text("2\n2 3 0 0 1 0 0 0 0 0\n1 5 0 0 1 0 0 0 0 0\n")
+            final = work / "final.txt"
+            subprocess.run([ts.ROOT / "build/distribution_bench", source, "0.03125", "32",
+                            "2", "0", "timing", final, "n2", "0.002"],
+                           env=ts.ev.thread_env(1), check=True, capture_output=True)
+            rows, stats = ts.trajectory(source, work, 2, "direct", "fixed", 1 / 32, None,
+                                        include_setup=True)
+            self.assertGreater(stats["seconds"], 0)
+            for actual, body in zip(rows, ts.read_state(final)):
+                for component, expected in zip(actual, body[1:7]):
+                    self.assertAlmostEqual(component, expected, places=11)
+
     def test_global_study_reads_catalog_and_uses_requested_step(self):
         repo = Path(__file__).resolve().parents[1]
         with TemporaryDirectory() as tmp:
@@ -29,7 +45,7 @@ class TimestepTests(unittest.TestCase):
                 initial, final = csv.DictReader(stream)
             self.assertEqual(float(initial["t"]), 0)
             self.assertEqual(float(final["t"]), 1)
-            self.assertEqual(int(final["events"]), 128)
+            self.assertEqual(int(final["events"]), 129)  # Opening event plus 128 steps.
             self.assertEqual(int(final["updates"]), 128 * 256)
 
     def test_central_errors(self):

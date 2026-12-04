@@ -1,8 +1,191 @@
 #include "nbody.h"
-#include <stdint.h>
+
+constexpr int SUMS = 11;
+constexpr int TILE = 512;
+
+static double *gathered, *partial;
+static int gathered_capacity, partial_capacity;
+
+static double sweep(const DirectPass *pass, int n, const int *ids, const bool *skip, bool rule,
+                    double *dv, double *acc, double *pot, double *far_acc, double *far_pot) {
+  const int threads = omp_get_max_threads(), tiles = (N + TILE - 1) / TILE;
+  gathered = reserve(gathered, &gathered_capacity, 7 * n, sizeof *gathered);
+  for (int q = 0; q < n; ++q) {
+    const int i = ids[q];
+    double x[3];
+    position_at(i, pass->now, x);
+    for (int c = 0; c < 3; ++c) gathered[c * n + q] = x[c];
+    gathered[3 * n + q] = pass->m[i];
+    gathered[4 * n + q] = rule ? pass->close_half[i] : 0;
+    gathered[5 * n + q] = pass->open_half[i];
+    gathered[6 * n + q] = rule ? 0 : pass->old_open_half[i];
+  }
+  partial = reserve(partial, &partial_capacity, SUMS * n * threads, sizeof *partial);
+  const double *ax = gathered, *ay = gathered + n, *az = gathered + 2 * n, *am = gathered + 3 * n;
+  const double *ac = gathered + 4 * n, *ao = gathered + 5 * n, *ag = gathered + 6 * n;
+  const double eps2 = params.eps * params.eps;
+  double fastest = 0;
+#pragma omp parallel if (tiles > 1) reduction(max : fastest)
+  {
+    double *mine = partial + (size_t)SUMS * n * omp_get_thread_num();
+    memset(mine, 0, sizeof *mine * SUMS * n);
+    double rx[TILE], ry[TILE], rz[TILE];
+#pragma omp for schedule(dynamic, 1)
+    for (int tile = 0; tile < tiles; ++tile) {
+      const int j0 = tile * TILE, count = j0 + TILE < N ? TILE : N - j0;
+      if (rule)
+        for (int k = 0; k < count; ++k) {
+          const double dt = (double)(pass->now - motion.t0[j0 + k]) * TICK_TIME;
+          pass->x[j0 + k] = motion.x[0][j0 + k] + motion.v[0][j0 + k] * dt;
+          pass->y[j0 + k] = motion.x[1][j0 + k] + motion.v[1][j0 + k] * dt;
+          pass->z[j0 + k] = motion.x[2][j0 + k] + motion.v[2][j0 + k] * dt;
+        }
+      const double *sx = pass->x + j0, *sy = pass->y + j0, *sz = pass->z + j0, *sm = pass->m + j0;
+      const double *sc = pass->close_half + j0, *so = pass->open_half + j0;
+      const double *sg = pass->old_open_half + j0;
+      memset(rx, 0, sizeof rx);
+      memset(ry, 0, sizeof ry);
+      memset(rz, 0, sizeof rz);
+      for (int q = 0; q < n; ++q) {
+        const double xi = ax[q], yi = ay[q], zi = az[q], mi = am[q], ci = ac[q], oi = ao[q],
+                     gi = ag[q];
+        double ix = 0, iy = 0, iz = 0, gx = 0, gy = 0, gz = 0, gp = 0, nx = 0, ny = 0, nz = 0,
+               np = 0;
+#pragma omp simd reduction(+ : ix, iy, iz, gx, gy, gz, gp, nx, ny, nz, np)
+        for (int k = 0; k < count; ++k) {
+          const double dx = sx[k] - xi, dy = sy[k] - yi, dz = sz[k] - zi;
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          const double inv_r2 = d2 > 0 ? 1 / (d2 + eps2) : 0, inv_r = sqrt(inv_r2),
+                       k3 = inv_r * inv_r2;
+          const double w = (smaller(ci, sc[k]) + smaller(oi, so[k]) - smaller(gi, sg[k])) * k3;
+          ix += sm[k] * w * dx;
+          iy += sm[k] * w * dy;
+          iz += sm[k] * w * dz;
+          rx[k] -= mi * w * dx;
+          ry[k] -= mi * w * dy;
+          rz[k] -= mi * w * dz;
+          if (rule) {
+            const double mk = sm[k] * k3, s = near_fraction(d2);
+            gx += mk * dx;
+            gy += mk * dy;
+            gz += mk * dz;
+            gp -= sm[k] * inv_r;
+            nx += s * mk * dx;
+            ny += s * mk * dy;
+            nz += s * mk * dz;
+            np -= s * sm[k] * inv_r;
+          }
+        }
+        const double sums[SUMS] = {ix, iy, iz, gx, gy, gz, gp, nx, ny, nz, np};
+        for (int k = 0; k < SUMS; ++k) mine[(size_t)SUMS * q + k] += sums[k];
+      }
+      for (int k = 0; k < count; ++k) {
+        const int j = j0 + k;
+        if (skip && !skip[j]) {
+          motion.x[0][j] = pass->x[j];
+          motion.x[1][j] = pass->y[j];
+          motion.x[2][j] = pass->z[j];
+          motion.t0[j] = pass->now;
+          motion.v[0][j] += rx[k];
+          motion.v[1][j] += ry[k];
+          motion.v[2][j] += rz[k];
+        }
+        double v[3];
+        velocity_of(j, v);
+        fastest = fmax(fastest, dot3(v, v));
+      }
+    }
+#pragma omp for
+    for (int q = 0; q < n; ++q) {
+      double sum[SUMS] = {};
+      for (int t = 0; t < omp_get_num_threads(); ++t)
+        for (int k = 0; k < SUMS; ++k) sum[k] += partial[(size_t)SUMS * (n * t + q) + k];
+      for (int c = 0; c < 3 && dv; ++c) dv[3 * ids[q] + c] += sum[c];
+      if (!rule) continue;
+      for (int c = 0; c < 3; ++c) {
+        acc[3 * q + c] = sum[3 + c];
+        far_acc[3 * q + c] = sum[3 + c] - sum[7 + c];
+      }
+      pot[q] = sum[6];
+      far_pot[q] = sum[6] - sum[10];
+    }
+  }
+  return fastest;
+}
+
+double direct_pass(const DirectPass *pass, int n, const int *ids, double *dv, double *acc,
+                   double *pot, double *far_acc, double *far_pot) {
+  return sweep(pass, n, ids, pass->is_active, true, dv, acc, pot, far_acc, far_pot);
+}
+
+void direct_field(const DirectPass *pass, int n, const int *ids, double *acc, double *pot,
+                  double *far_acc, double *far_pot) {
+  if (n) sweep(pass, n, ids, NULL, true, NULL, acc, pot, far_acc, far_pot);
+}
+
+void direct_correction(const DirectPass *pass, int n, const int *ids, const bool *is_changed,
+                       double *dv) {
+  if (n) sweep(pass, n, ids, is_changed, false, dv, NULL, NULL, NULL, NULL);
+}
+
+void direct_candidates(const DirectPass *pass, const double *y, double reach, int self,
+                       void (*visit)(int j, void *context), void *context) {
+  const double reach2 = reach * reach;
+  for (int j0 = 0; j0 < N; j0 += TILE) {
+    const int count = j0 + TILE < N ? TILE : N - j0;
+    const double *sx = pass->x + j0, *sy = pass->y + j0, *sz = pass->z + j0;
+    int hits = 0;
+#pragma omp simd reduction(+ : hits)
+    for (int k = 0; k < count; ++k) {
+      const double dx = sx[k] - y[0], dy = sy[k] - y[1], dz = sz[k] - y[2];
+      hits += dx * dx + dy * dy + dz * dz < reach2;
+    }
+    for (int k = 0; hits && k < count; ++k) {
+      const double dx = sx[k] - y[0], dy = sy[k] - y[1], dz = sz[k] - y[2];
+      if (j0 + k != self && dx * dx + dy * dy + dz * dz < reach2) visit(j0 + k, context);
+    }
+  }
+}
+
+void kick_everyone(const double *x, const double *y, const double *z, const double *m,
+                   double weight, double *dv) {
+  const int threads = omp_get_max_threads();
+  partial = reserve(partial, &partial_capacity, 3 * N * threads, sizeof *partial);
+  const double eps2 = params.eps * params.eps;
+#pragma omp parallel
+  {
+    double *mine = partial + 3 * (size_t)N * omp_get_thread_num();
+    memset(mine, 0, sizeof *mine * 3 * N);
+#pragma omp for schedule(dynamic, 16)
+    for (int i = 0; i < N; ++i) {
+      const double xi = x[i], yi = y[i], zi = z[i], mi = m[i];
+      double ax = 0, ay = 0, az = 0;
+#pragma omp simd reduction(+ : ax, ay, az)
+      for (int j = i + 1; j < N; ++j) {
+        const double rx = x[j] - xi, ry = y[j] - yi, rz = z[j] - zi;
+        const double inv_r2 = 1 / (rx * rx + ry * ry + rz * rz + eps2),
+                     k = weight * inv_r2 * sqrt(inv_r2);
+        ax += m[j] * k * rx;
+        ay += m[j] * k * ry;
+        az += m[j] * k * rz;
+        mine[3 * j] -= mi * k * rx;
+        mine[3 * j + 1] -= mi * k * ry;
+        mine[3 * j + 2] -= mi * k * rz;
+      }
+      mine[3 * i] += ax;
+      mine[3 * i + 1] += ay;
+      mine[3 * i + 2] += az;
+    }
+#pragma omp for
+    for (int k = 0; k < 3 * N; ++k) {
+      double sum = 0;
+      for (int t = 0; t < omp_get_num_threads(); ++t) sum += partial[3 * (size_t)N * t + k];
+      dv[k] += sum;
+    }
+  }
+}
 
 constexpr int N_LOCAL = 40;
-constexpr int N_LOCAL_RATE = 13;
 
 long long n_rebuilds;
 
@@ -14,9 +197,8 @@ typedef struct {
 
 typedef struct {
   int child[8];
-  int parent;
+  int parent, depth;
   int first, count;
-  int n_active;
   double center[3];
   double half_size;
   double radius;
@@ -32,54 +214,32 @@ typedef struct {
 typedef struct {
   IntList m2l;
   IntList p2p;
-  double local[N_LOCAL], local_rate[N_LOCAL_RATE];
+  double local[N_LOCAL];
   int n_users;
 } FmmCell;
 
 static Cell *cells;
 static FmmCell *fmm_cells;
 static int n_cells, cell_capacity, fmm_capacity;
-static bool lists_stale, with_jerk;
+static bool lists_stale, fmm_lists_ready, with_near;
 static double t_build, eps2, theta2;
-static int *tree_order, *place_in_tree, *leaf_of;
-static int *bh_slots, *bh_leaves;
+static int *tree_order, *place_in_tree, *leaf_of, *tree_scratch;
+static double *tree_pos;
 static double *line_x, *line_v, *line_m;
-static bool *active_in_tree;
-static Force *direct_sums;
-static size_t direct_capacity;
 
-void forces_init(void) {
+void forces_init(int n_all) {
   tree_order = malloc(sizeof(int) * N);
-  place_in_tree = malloc(sizeof(int) * N);
+  place_in_tree = malloc(sizeof(int) * n_all);
+  for (int j = 0; j < n_all; ++j) place_in_tree[j] = -1;
   leaf_of = malloc(sizeof(int) * N);
-  if (params.method == BH) {
-    bh_slots = malloc(sizeof *bh_slots * N);
-    bh_leaves = malloc(sizeof *bh_leaves * N);
-  }
+  tree_scratch = malloc(sizeof(int) * N);
+  tree_pos = malloc(sizeof(double) * 3 * N);
   line_x = malloc(sizeof(double) * 3 * N);
   line_v = malloc(sizeof(double) * 3 * N);
   line_m = malloc(sizeof(double) * N);
   eps2 = params.eps * params.eps;
-  with_jerk = params.mode == PER_PARTICLE;
   theta2 = params.theta_bh * params.theta_bh;
-  n_rebuilds = 0;
-}
-
-void forces_free(void) {
-  free(tree_order);
-  free(place_in_tree);
-  free(leaf_of);
-  free(bh_slots);
-  free(bh_leaves);
-  bh_slots = bh_leaves = NULL;
-  free(line_x);
-  free(line_v);
-  free(line_m);
-  free(active_in_tree);
-  free(direct_sums);
-  active_in_tree = NULL;
-  direct_sums = NULL;
-  direct_capacity = 0;
+  with_near = !params.fixed;
 }
 
 static void push(IntList *list, int value) {
@@ -90,7 +250,11 @@ static void push(IntList *list, int value) {
 static int new_cell(int parent, const double *center, double half_size, int first, int count) {
   cells = reserve(cells, &cell_capacity, n_cells + 1, sizeof *cells);
   Cell *c = &cells[n_cells];
-  *c = (Cell){.parent = parent, .first = first, .count = count, .half_size = half_size};
+  *c = (Cell){.parent = parent,
+              .depth = parent < 0 ? 0 : cells[parent].depth + 1,
+              .first = first,
+              .count = count,
+              .half_size = half_size};
   memcpy(c->center, center, sizeof c->center);
   for (int k = 0; k < 8; ++k) c->child[k] = -1;
   return n_cells++;
@@ -123,7 +287,7 @@ static void split_cell(int ci, const double *pos, int *scratch, int depth) {
   const double half = cells[ci].half_size;
   double center[3];
   memcpy(center, cells[ci].center, sizeof center);
-  if (count <= params.leaf_size || depth > 40) return;
+  if (count <= LEAF_SIZE || depth > 40) return;
   int n_in[8] = {}, start[8], next[8];
   for (int q = first; q < first + count; ++q) n_in[octant(pos + 3 * tree_order[q], center)]++;
   start[0] = first;
@@ -142,8 +306,6 @@ static void split_cell(int ci, const double *pos, int *scratch, int depth) {
   }
 }
 
-static void build_fmm_lists(void);
-
 static void add_child_moments(Cell *parent, const Cell *child) {
   Moments *p = &parent->moments;
   const Moments *c = &child->moments;
@@ -155,68 +317,104 @@ static void add_child_moments(Cell *parent, const Cell *child) {
     p->D[1][a] += c->D[1][a];
     for (int b = 0; b < 3; ++b) {
       const int ab = 3 * a + b;
-      p->S[0][ab] += c->S[0][ab] + h[a] * c->D[0][b] + c->D[0][a] * h[b]
-                      + c->mass * h[a] * h[b];
+      p->S[0][ab] += c->S[0][ab] + h[a] * c->D[0][b] + c->D[0][a] * h[b] + c->mass * h[a] * h[b];
       p->S[1][ab] += c->S[1][ab] + h[a] * c->D[1][b] + c->D[1][a] * h[b];
       p->S[2][ab] += c->S[2][ab];
     }
   }
 }
 
-static void summarize_cell(int ci, const double *pos, int task_grain) {
+static int *dirty, n_dirty, dirty_capacity, *depth_count, *by_depth, depth_capacity,
+    by_depth_capacity;
+static unsigned char *is_dirty;
+static int is_dirty_capacity;
+
+static void start_dirty(void) {
+  if (is_dirty_capacity < n_cells) {
+    is_dirty = realloc(is_dirty, n_cells);
+    memset(is_dirty + is_dirty_capacity, 0, n_cells - is_dirty_capacity);
+    is_dirty_capacity = n_cells;
+  }
+  n_dirty = 0;
+}
+
+static void mark_dirty(int c) {
+  if (is_dirty[c]) return;
+  is_dirty[c] = 1;
+  dirty = reserve(dirty, &dirty_capacity, n_dirty + 1, sizeof *dirty);
+  dirty[n_dirty++] = c;
+}
+
+static void recompute_cell(int ci) {
   Cell *c = &cells[ci];
-  double radius2 = 0;
+  c->moments = (Moments){};
+  c->max_speed = 0;
+  double radius2 = 0, radius = 0;
   if (is_leaf(c)) {
-    double speed2 = 0;
     for (int q = c->first; q < c->first + c->count; ++q) {
-      const int j = tree_order[q];
-      const Particle *p = &particles[j];
       double d[3];
-      sub3(pos + 3 * j, c->center, d);
-      c->moments.mass += p->m;
-      add_line(&c->moments, p->m, d, p->v);
+      sub3(line_x + 3 * q, c->center, d);
+      c->moments.mass += line_m[q];
+      add_line(&c->moments, line_m[q], d, line_v + 3 * q);
       radius2 = fmax(radius2, dot3(d, d));
-      speed2 = fmax(speed2, dot3(p->v, p->v));
-      leaf_of[j] = ci;
+      c->max_speed = fmax(c->max_speed, norm3(line_v + 3 * q));
     }
-    c->max_speed = sqrt(speed2);
+    radius = sqrt(radius2);
   } else {
-    for (int k = 0; k < 8; ++k) {
-      const int child = c->child[k];
-      if (child < 0) continue;
-      if (task_grain && cells[child].count >= task_grain) {
-#pragma omp task firstprivate(child, pos, task_grain)
-        summarize_cell(child, pos, task_grain);
-      } else {
-        summarize_cell(child, pos, 0);
-      }
-    }
-    // The opening test uses the farthest particle from this cell's own center.
-    for (int q = c->first; q < c->first + c->count; ++q)
-      radius2 = fmax(radius2, dist2(pos + 3 * tree_order[q], c->center));
-    // Only this task writes the parent. Combine completed children in octant order.
-    if (task_grain) {
-#pragma omp taskwait
-    }
     for (int k = 0; k < 8; ++k) {
       if (c->child[k] < 0) continue;
       const Cell *child = &cells[c->child[k]];
       add_child_moments(c, child);
       c->max_speed = fmax(c->max_speed, child->max_speed);
+      radius = fmax(radius, sqrt(dist2(child->center, c->center)) + child->radius);
     }
   }
-  c->radius = sqrt(radius2);
-  c->list_speed = (1 + params.list_speed_margin) * c->max_speed;
+  c->radius = radius;
+}
+
+static void recompute_dirty(void) {
+  int deepest = 0;
+  for (int k = 0; k < n_dirty; ++k)
+    deepest = cells[dirty[k]].depth > deepest ? cells[dirty[k]].depth : deepest;
+  depth_count = reserve(depth_count, &depth_capacity, deepest + 2, sizeof *depth_count);
+  memset(depth_count, 0, sizeof *depth_count * (deepest + 2));
+  for (int k = 0; k < n_dirty; ++k) ++depth_count[cells[dirty[k]].depth + 1];
+  for (int d = 1; d <= deepest + 1; ++d) depth_count[d] += depth_count[d - 1];
+  by_depth = reserve(by_depth, &by_depth_capacity, n_dirty, sizeof *by_depth);
+  for (int k = 0; k < n_dirty; ++k) by_depth[depth_count[cells[dirty[k]].depth]++] = dirty[k];
+  for (int d = deepest, end = n_dirty; d >= 0; --d) {
+    const int begin = d == 0 ? 0 : depth_count[d - 1];
+#pragma omp parallel for schedule(dynamic, 16) if (end - begin > 256)
+    for (int k = begin; k < end; ++k) recompute_cell(by_depth[k]);
+    end = begin;
+  }
+  for (int k = 0; k < n_dirty; ++k) is_dirty[dirty[k]] = 0;
+}
+
+void update_tree_after_kicks(const int *kicked, int n, double t) {
+  const double dt = t - t_build;
+  start_dirty();
+  for (int q = 0; q < n; ++q) {
+    const int j = kicked[q], place = place_in_tree[j];
+    if (place < 0) continue;
+    for (int k = 0; k < 3; ++k) {
+      line_x[3 * place + k] = motion.x[k][j] + motion.v[k][j] * (t - time_of(motion.t0[j]) - dt);
+      line_v[3 * place + k] = motion.v[k][j];
+    }
+    for (int c = leaf_of[j]; c >= 0 && !is_dirty[c]; c = cells[c].parent) mark_dirty(c);
+  }
+  recompute_dirty();
+  for (int k = 0; k < n_dirty; ++k)
+    lists_stale |= cells[dirty[k]].max_speed > cells[dirty[k]].list_speed;
 }
 
 void build_tree(double t) {
-  double *pos = malloc(sizeof(double) * 3 * N), center[3], extent = 0;
+  double *pos = tree_pos, center[3], extent = 0;
   double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-  int *scratch = malloc(sizeof(int) * N);
-  for (int j = 0; j < N; ++j) {
-    const Particle *p = &particles[j];
+  const int n = N;
+  for (int j = 0; j < n; ++j) {
     for (int k = 0; k < 3; ++k) {
-      pos[3 * j + k] = p->x[k] + p->v[k] * (t - p->x_time);
+      pos[3 * j + k] = motion.x[k][j] + motion.v[k][j] * (t - time_of(motion.t0[j]));
       lo[k] = fmin(lo[k], pos[3 * j + k]);
       hi[k] = fmax(hi[k], pos[3 * j + k]);
     }
@@ -227,135 +425,72 @@ void build_tree(double t) {
     extent = fmax(extent, hi[k] - lo[k]);
   }
   n_cells = 0;
-  new_cell(-1, center, extent / 2 * 1.0001 + 1e-12, 0, N);
-  split_cell(0, pos, scratch, 0);
-
-#pragma omp parallel if (N >= 256 && omp_get_max_threads() > 1)
-  {
-#pragma omp single
-    {
-      const int workers = omp_get_num_threads();
-      const int bodies_per_worker = N / workers / 4;
-      const int task_grain = workers == 1 ? 0 : (bodies_per_worker > 64 ? bodies_per_worker : 64);
-      summarize_cell(0, pos, task_grain);
-    }
-#pragma omp for schedule(static)
-    for (int q = 0; q < N; ++q) {
-      const int j = tree_order[q];
-      place_in_tree[j] = q;
-      line_m[q] = particles[j].m;
-      memcpy(line_x + 3 * q, pos + 3 * j, sizeof(double) * 3);
-      memcpy(line_v + 3 * q, particles[j].v, sizeof(double) * 3);
-    }
+  new_cell(-1, center, extent / 2 * 1.0001 + 1e-12, 0, n);
+  split_cell(0, pos, tree_scratch, 0);
+#pragma omp parallel for if (n > 8192)
+  for (int q = 0; q < n; ++q) {
+    const int j = tree_order[q];
+    place_in_tree[j] = q;
+    line_m[q] = particles[j].m;
+    memcpy(line_x + 3 * q, pos + 3 * j, sizeof(double) * 3);
+    velocity_of(j, line_v + 3 * q);
   }
-  free(pos);
-  free(scratch);
+  start_dirty();
+  for (int c = 0; c < n_cells; ++c) {
+    mark_dirty(c);
+    for (int q = cells[c].first; is_leaf(&cells[c]) && q < cells[c].first + cells[c].count; ++q)
+      leaf_of[tree_order[q]] = c;
+  }
+  recompute_dirty();
+  for (int c = 0; c < n_cells; ++c)
+    cells[c].list_speed = (1 + LIST_SPEED_MARGIN) * cells[c].max_speed;
   t_build = t;
   ++n_rebuilds;
   lists_stale = false;
-  if (params.method == FMM) build_fmm_lists();
+  fmm_lists_ready = false;
 }
 
-bool rebuild_due(double t) { return t - t_build > params.rebuild_interval || lists_stale; }
+bool rebuild_due(double t) { return t - t_build > REBUILD_INTERVAL || lists_stale; }
 
-void update_tree_after_kicks(const int *kicked, int n, double t) {
-  const double dt = t - t_build;
-  bool stale = false;
-#pragma omp parallel if (n > 16) reduction(|| : stale)
-  {
-    const int thread = omp_get_thread_num(), n_threads = omp_get_num_threads();
-    for (int q = 0; q < n; ++q) {
-      const Particle *p = &particles[kicked[q]];
-      const int place = place_in_tree[kicked[q]];
-      const double speed = norm3(p->v);
-      double new_x[3];
-      for (int k = 0; k < 3; ++k) new_x[k] = p->x[k] - p->v[k] * dt;
-      for (int ci = leaf_of[kicked[q]]; ci >= 0; ci = cells[ci].parent) {
-        if (ci % n_threads != thread) continue;
-        Cell *c = &cells[ci];
-        double old_d[3], new_d[3];
-        sub3(line_x + 3 * place, c->center, old_d);
-        sub3(new_x, c->center, new_d);
-        add_line(&c->moments, -p->m, old_d, line_v + 3 * place);
-        add_line(&c->moments, p->m, new_d, p->v);
-        c->max_speed = fmax(c->max_speed, speed);
-        stale = stale || c->max_speed > c->list_speed;
-      }
-    }
-  }
-  lists_stale = lists_stale || stale;
-  for (int q = 0; q < n; ++q) {
-    const Particle *p = &particles[kicked[q]];
-    const int place = place_in_tree[kicked[q]];
-    for (int k = 0; k < 3; ++k) {
-      line_x[3 * place + k] = p->x[k] - p->v[k] * dt;
-      line_v[3 * place + k] = p->v[k];
-    }
-  }
-}
-
-typedef struct {
-  double inv_r, inv_r3, jerk_direction[3];
-} PlummerPair;
-
-// Geometry shared by both endpoints. r and u point from target to source.
-static inline PlummerPair plummer_pair(const double *r, const double *u) {
-  const double inv_r2 = 1 / (dot3(r, r) + eps2), inv_r = sqrt(inv_r2);
-  PlummerPair pair = {.inv_r = inv_r, .inv_r3 = inv_r * inv_r2};
-  if (!u) return pair;
-  const double radial = 3 * dot3(r, u) * inv_r2;
-  for (int k = 0; k < 3; ++k) pair.jerk_direction[k] = u[k] - radial * r[k];
-  return pair;
-}
-
-static void sum_lines(const double *y, const double *w, int q_begin, int q_end, int self,
-                      double dt, Force *f) {
-  double ax = 0, ay = 0, az = 0, jx = 0, jy = 0, jz = 0, pot = 0;
-#pragma omp simd reduction(+ : ax, ay, az, jx, jy, jz, pot)
+static void sum_lines(const double *y, int q_begin, int q_end, int self, double dt, Force *f) {
+  const bool near = with_near;
+  double ax = 0, ay = 0, az = 0, pot = 0, nx = 0, ny = 0, nz = 0, near_pot = 0;
+#pragma omp simd reduction(+ : ax, ay, az, pot, nx, ny, nz, near_pot)
   for (int q = q_begin; q < q_end; ++q) {
     if (q == self) continue;
-    double r[3], u[3];
-    for (int k = 0; k < 3; ++k) {
-      r[k] = line_x[3 * q + k] + line_v[3 * q + k] * dt - y[k];
-      u[k] = line_v[3 * q + k] - w[k];
-    }
-    const PlummerPair pair = plummer_pair(r, u);
-    const double scale = line_m[q] * pair.inv_r3;
+    double r[3];
+    for (int k = 0; k < 3; ++k) r[k] = line_x[3 * q + k] + line_v[3 * q + k] * dt - y[k];
+    double inv_r;
+    const double inv_r3 = softened(dot3(r, r), &inv_r), scale = line_m[q] * inv_r3;
     ax += scale * r[0];
     ay += scale * r[1];
     az += scale * r[2];
-    if (with_jerk) {
-      jx += scale * pair.jerk_direction[0];
-      jy += scale * pair.jerk_direction[1];
-      jz += scale * pair.jerk_direction[2];
+    pot -= line_m[q] * inv_r;
+    if (near) {
+      const double fraction = near_fraction(dot3(r, r)) * line_m[q];
+      nx += fraction * inv_r3 * r[0];
+      ny += fraction * inv_r3 * r[1];
+      nz += fraction * inv_r3 * r[2];
+      near_pot -= fraction * inv_r;
     }
-    pot -= line_m[q] * pair.inv_r;
   }
   f->acc[0] += ax;
   f->acc[1] += ay;
   f->acc[2] += az;
-  f->jerk[0] += jx;
-  f->jerk[1] += jy;
-  f->jerk[2] += jz;
   f->pot += pot;
+  f->near_acc[0] += nx;
+  f->near_acc[1] += ny;
+  f->near_acc[2] += nz;
+  f->near_pot += near_pot;
 }
 
-static inline void moments_at(const Moments *mo, double dt, double *D, double *S, double *dD,
-                              double *dS) {
-  for (int k = 0; k < 3; ++k) {
-    D[k] = mo->D[0][k] + dt * mo->D[1][k];
-    dD[k] = mo->D[1][k];
-  }
-  for (int k = 0; k < 9; ++k) {
-    S[k] = mo->S[0][k] + dt * (mo->S[1][k] + dt * mo->S[2][k]);
-    dS[k] = mo->S[1][k] + 2 * dt * mo->S[2][k];
-  }
-}
-
-static void multipole_to_local(double *L, const double *center_a, const double *center_b, double M,
-                               const double *D, const double *S, int order) {
-  double R[3], SR[3];
-  sub3(center_a, center_b, R);
+static void multipole_to_local(double *L, const double *center_a, const Cell *b, double dt) {
+  const Moments *mo = &b->moments;
+  const double M = mo->mass;
+  double R[3], SR[3], D[3], S[9];
+  for (int k = 0; k < 3; ++k) D[k] = mo->D[0][k] + dt * mo->D[1][k];
+  for (int k = 0; k < 9; ++k) S[k] = mo->S[0][k] + dt * (mo->S[1][k] + dt * mo->S[2][k]);
+  sub3(center_a, b->center, R);
   const double g1 = 1 / sqrt(dot3(R, R) + eps2), inv_R2 = g1 * g1;
   const double g3 = g1 * inv_R2, g5 = g3 * inv_R2, g7 = g5 * inv_R2;
   for (int i = 0; i < 3; ++i) SR[i] = dot3(S + 3 * i, R);
@@ -364,11 +499,9 @@ static void multipole_to_local(double *L, const double *center_a, const double *
   for (int i = 0; i < 3; ++i) {
     L[1 + i] += -M * R[i] * g3 - 3 * R[i] * RD * g5 + D[i] * g3 +
                 0.5 * (-15 * R[i] * RSR * g7 + 3 * (2 * SR[i] + R[i] * trace_S) * g5);
-    if (order < 2) continue;
     for (int j = 0; j < 3; ++j) {
       L[4 + 3 * i + j] += M * (3 * R[i] * R[j] * g5 - (i == j) * g3) + 15 * R[i] * R[j] * RD * g7 -
                           3 * ((i == j) * RD + R[i] * D[j] + D[i] * R[j]) * g5;
-      if (order < 3) continue;
       for (int k = 0; k < 3; ++k)
         L[13 + 9 * i + 3 * j + k] +=
             M * (-15 * R[i] * R[j] * R[k] * g7 +
@@ -377,23 +510,16 @@ static void multipole_to_local(double *L, const double *center_a, const double *
   }
 }
 
-static void evaluate_local(const double *L, const double *dL, const double *r, const double *w,
-                           Force *f) {
-  double L2r[3] = {}, L3rr[3] = {}, dL2r[3] = {}, gradient_w[3] = {};
+static void evaluate_local(const double *L, const double *r, Force *f) {
+  double L2r[3] = {}, L3rr[3] = {};
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j) {
       double L3r = 0;
       for (int k = 0; k < 3; ++k) L3r += L[13 + 9 * i + 3 * j + k] * r[k];
       L2r[i] += L[4 + 3 * i + j] * r[j];
       L3rr[i] += L3r * r[j];
-      if (!with_jerk) continue;
-      dL2r[i] += dL[4 + 3 * i + j] * r[j];
-      gradient_w[i] += (L[4 + 3 * i + j] + L3r) * w[j];
     }
-  for (int i = 0; i < 3; ++i) {
-    f->acc[i] += L[1 + i] + L2r[i] + 0.5 * L3rr[i];
-    if (with_jerk) f->jerk[i] += dL[1 + i] + dL2r[i] + gradient_w[i];
-  }
+  for (int i = 0; i < 3; ++i) f->acc[i] += L[1 + i] + L2r[i] + 0.5 * L3rr[i];
   f->pot -= L[0] + dot3(r, L + 1) + 0.5 * dot3(r, L2r) + dot3(r, L3rr) / 6;
 }
 
@@ -402,33 +528,44 @@ static inline bool bh_accepts(const Cell *c, const double *y, double dt) {
   return R * R < theta2 * dist2(y, c->center);
 }
 
-static inline void add_point_moments(const double *y, const double *w, const Cell *c,
-                                     const double *D, const double *S, const double *dD, Force *f) {
-  const double M = c->moments.mass;
-  double L[4] = {}, r[3], u[3];
-  multipole_to_local(L, y, c->center, M, D, S, 1);
-  add_scaled3(f->acc, 1, L + 1);
-  f->pot -= L[0];
-  if (!with_jerk) return;
-  for (int k = 0; k < 3; ++k) {
-    r[k] = c->center[k] + D[k] / M - y[k];
-    u[k] = dD[k] / M - w[k];
+static void multipoles_to_point(const double *y, const int *list, int n, double dt, Force *f) {
+  double ax = 0, ay = 0, az = 0, pot = 0;
+#pragma omp simd reduction(+ : ax, ay, az, pot)
+  for (int k = 0; k < n; ++k) {
+    const Cell *c = &cells[list[k]];
+    const Moments *mo = &c->moments;
+    const double Rx = y[0] - c->center[0], Ry = y[1] - c->center[1], Rz = y[2] - c->center[2];
+    const double Dx = mo->D[0][0] + dt * mo->D[1][0], Dy = mo->D[0][1] + dt * mo->D[1][1];
+    const double Dz = mo->D[0][2] + dt * mo->D[1][2];
+    const double Sxx = mo->S[0][0] + dt * (mo->S[1][0] + dt * mo->S[2][0]);
+    const double Sxy = mo->S[0][1] + dt * (mo->S[1][1] + dt * mo->S[2][1]);
+    const double Sxz = mo->S[0][2] + dt * (mo->S[1][2] + dt * mo->S[2][2]);
+    const double Syy = mo->S[0][4] + dt * (mo->S[1][4] + dt * mo->S[2][4]);
+    const double Syz = mo->S[0][5] + dt * (mo->S[1][5] + dt * mo->S[2][5]);
+    const double Szz = mo->S[0][8] + dt * (mo->S[1][8] + dt * mo->S[2][8]);
+    const double SRx = Sxx * Rx + Sxy * Ry + Sxz * Rz, SRy = Sxy * Rx + Syy * Ry + Syz * Rz;
+    const double SRz = Sxz * Rx + Syz * Ry + Szz * Rz;
+    const double g1 = 1 / sqrt(Rx * Rx + Ry * Ry + Rz * Rz + eps2), inv_R2 = g1 * g1;
+    const double g3 = g1 * inv_R2, g5 = g3 * inv_R2, g7 = g5 * inv_R2, M = mo->mass;
+    const double RD = Rx * Dx + Ry * Dy + Rz * Dz, RSR = Rx * SRx + Ry * SRy + Rz * SRz,
+                 trace = Sxx + Syy + Szz;
+    pot -= M * g1 + RD * g3 + 0.5 * (3 * RSR * g5 - trace * g3);
+    ax += -M * Rx * g3 - 3 * Rx * RD * g5 + Dx * g3 +
+          0.5 * (-15 * Rx * RSR * g7 + 3 * (2 * SRx + Rx * trace) * g5);
+    ay += -M * Ry * g3 - 3 * Ry * RD * g5 + Dy * g3 +
+          0.5 * (-15 * Ry * RSR * g7 + 3 * (2 * SRy + Ry * trace) * g5);
+    az += -M * Rz * g3 - 3 * Rz * RD * g5 + Dz * g3 +
+          0.5 * (-15 * Rz * RSR * g7 + 3 * (2 * SRz + Rz * trace) * g5);
   }
-  const double inv_r2 = 1 / (dot3(r, r) + eps2), m_r3 = M * inv_r2 * sqrt(inv_r2);
-  const double rv3 = 3 * dot3(r, u) * inv_r2;
-  for (int k = 0; k < 3; ++k) f->jerk[k] += m_r3 * (u[k] - rv3 * r[k]);
+  f->acc[0] += ax;
+  f->acc[1] += ay;
+  f->acc[2] += az;
+  f->pot += pot;
 }
 
-static void multipole_to_point(const double *y, const double *w, const Cell *c, double dt,
-                               Force *f) {
-  double D[3], S[9], dD[3], dS[9];
-  moments_at(&c->moments, dt, D, S, dD, dS);
-  add_point_moments(y, w, c, D, S, dD, f);
-}
+constexpr int FAR_BATCH = 256;
 
-static double window_radius(const Cell *c) {
-  return c->radius + c->list_speed * params.rebuild_interval;
-}
+static double window_radius(const Cell *c) { return c->radius + c->list_speed * REBUILD_INTERVAL; }
 
 static void build_lists(int a, const IntList *candidates) {
   const Cell *A = &cells[a];
@@ -439,7 +576,7 @@ static void build_lists(int a, const IntList *candidates) {
     const int b = open.item[--open.n];
     const Cell *B = &cells[b];
     const double ra = window_radius(A), rb = window_radius(B);
-    if (ra + rb < params.theta_fmm * sqrt(dist2(A->center, B->center))) {
+    if (ra + rb < THETA_FMM * sqrt(dist2(A->center, B->center))) {
       push(&fmm_cells[a].m2l, b);
     } else if (is_leaf(A) && is_leaf(B)) {
       push(&fmm_cells[a].p2p, b);
@@ -470,115 +607,73 @@ static void build_fmm_lists(void) {
 #pragma omp parallel
 #pragma omp single
   build_lists(0, &all);
+  fmm_lists_ready = true;
 }
 
 static IntList used_cells;
 static void prepare_local_expansions(int n, const int *ids, double dt) {
   for (int j = 0; j < n; ++j)
-    for (int c = leaf_of[ids[j]]; c >= 0; c = cells[c].parent)
+    for (int c = place_in_tree[ids[j]] < 0 ? -1 : leaf_of[ids[j]]; c >= 0; c = cells[c].parent)
       if (fmm_cells[c].n_users++ == 0) push(&used_cells, c);
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if (used_cells.n > 16)
   for (int q = 0; q < used_cells.n; ++q) {
     const double *center = cells[used_cells.item[q]].center;
     FmmCell *a = &fmm_cells[used_cells.item[q]];
-    if (a->n_users < params.fmm_min_share) continue;
+    if (a->n_users < FMM_MIN_SHARE) continue;
     memset(a->local, 0, sizeof a->local);
-    memset(a->local_rate, 0, sizeof a->local_rate);
-    for (int k = 0; k < a->m2l.n; ++k) {
-      const Cell *b = &cells[a->m2l.item[k]];
-      double D[3], S[9], dD[3], dS[9];
-      moments_at(&b->moments, dt, D, S, dD, dS);
-      multipole_to_local(a->local, center, b->center, b->moments.mass, D, S, 3);
-      if (with_jerk) multipole_to_local(a->local_rate, center, b->center, 0, dD, dS, 2);
-    }
+    for (int k = 0; k < a->m2l.n; ++k)
+      multipole_to_local(a->local, center, &cells[a->m2l.item[k]], dt);
   }
 }
 
-static void bh_walk(const double *y, const double *w, int c, int self, double dt, Force *f) {
-  int stack[512], top = 0;
+static void bh_walk(const double *y, int c, int self, double dt, Force *f) {
+  int stack[512], top = 0, far[FAR_BATCH], n_far = 0;
   stack[top++] = c;
   while (top) {
-    const Cell *cell = &cells[stack[--top]];
+    const int ci = stack[--top];
+    const Cell *cell = &cells[ci];
     if ((self < cell->first || self >= cell->first + cell->count) && bh_accepts(cell, y, dt)) {
-      multipole_to_point(y, w, cell, dt, f);
+      far[n_far++] = ci;
+      if (n_far == FAR_BATCH) {
+        multipoles_to_point(y, far, n_far, dt, f);
+        n_far = 0;
+      }
     } else if (is_leaf(cell)) {
-      sum_lines(y, w, cell->first, cell->first + cell->count, self, dt, f);
+      sum_lines(y, cell->first, cell->first + cell->count, self, dt, f);
     } else {
       for (int k = 0; k < 8; ++k)
         if (cell->child[k] >= 0) stack[top++] = cell->child[k];
     }
   }
+  multipoles_to_point(y, far, n_far, dt, f);
 }
 
-static void bh_walk_leaf(const Cell *leaf, const int *ids, double dt, Force *out) {
-  const int *slots = bh_slots + leaf->first;
-  const double *first = particles[ids[slots[0]]].x;
-  double lo[3], hi[3];
-  memcpy(lo, first, sizeof lo);
-  memcpy(hi, first, sizeof hi);
-  for (int a = 1; a < leaf->n_active; ++a) {
-    const double *x = particles[ids[slots[a]]].x;
-    for (int k = 0; k < 3; ++k) {
-      lo[k] = fmin(lo[k], x[k]);
-      hi[k] = fmax(hi[k], x[k]);
-    }
-  }
-  const double span = fmax(hi[0] - lo[0], fmax(hi[1] - lo[1], hi[2] - lo[2]));
-  if (leaf->n_active == 1 || span > 2 * leaf->half_size) {
-    for (int a = 0; a < leaf->n_active; ++a) {
-      const Particle *p = &particles[ids[slots[a]]];
-      const int self = eps2 == 0 ? place_in_tree[ids[slots[a]]] : -1;
-      bh_walk(p->x, p->v, 0, self, dt, &out[slots[a]]);
-    }
-    return;
-  }
-
-  int stack[512], top = 0;
-  stack[top++] = 0;
-  while (top) {
-    const Cell *c = &cells[stack[--top]];
-    const bool disjoint = c->first + c->count <= leaf->first || leaf->first + leaf->count <= c->first;
-    double nearest[3];
-    for (int k = 0; k < 3; ++k) nearest[k] = fmax(lo[k], fmin(hi[k], c->center[k]));
-    if (disjoint && bh_accepts(c, nearest, dt)) {
-      double D[3], S[9], dD[3], dS[9];
-      moments_at(&c->moments, dt, D, S, dD, dS);
-      for (int a = 0; a < leaf->n_active; ++a) {
-        const Particle *p = &particles[ids[slots[a]]];
-        add_point_moments(p->x, p->v, c, D, S, dD, &out[slots[a]]);
-      }
-    } else if (is_leaf(c)) {
-      for (int a = 0; a < leaf->n_active; ++a) {
-        const Particle *p = &particles[ids[slots[a]]];
-        const int self = eps2 == 0 ? place_in_tree[ids[slots[a]]] : -1;
-        sum_lines(p->x, p->v, c->first, c->first + c->count, self, dt, &out[slots[a]]);
-      }
-    } else {
-      for (int k = 0; k < 8; ++k)
-        if (c->child[k] >= 0) stack[top++] = c->child[k];
-    }
-  }
-}
-
-static void fmm_sum(const double *y, const double *w, int leaf, int self, double dt, Force *f) {
+static void fmm_sum(const double *y, int leaf, int self, double dt, Force *f) {
   for (int c = leaf; c >= 0; c = cells[c].parent) {
     const FmmCell *fc = &fmm_cells[c];
-    if (fc->n_users >= params.fmm_min_share) {
+    if (fc->n_users >= FMM_MIN_SHARE) {
       double r[3];
       sub3(y, cells[c].center, r);
-      evaluate_local(fc->local, fc->local_rate, r, w, f);
+      evaluate_local(fc->local, r, f);
     } else {
-      for (int k = 0; k < fc->m2l.n; ++k) multipole_to_point(y, w, &cells[fc->m2l.item[k]], dt, f);
+      multipoles_to_point(y, fc->m2l.item, fc->m2l.n, dt, f);
     }
   }
   const IntList *near = &fmm_cells[leaf].p2p;
+  int far[FAR_BATCH], n_far = 0;
   for (int k = 0; k < near->n; ++k) {
     const Cell *b = &cells[near->item[k]];
-    if (near->item[k] != leaf && bh_accepts(b, y, dt))
-      multipole_to_point(y, w, b, dt, f);
-    else
-      sum_lines(y, w, b->first, b->first + b->count, self, dt, f);
+    if (near->item[k] != leaf && bh_accepts(b, y, dt)) {
+      far[n_far++] = near->item[k];
+      if (n_far == FAR_BATCH) {
+        multipoles_to_point(y, far, n_far, dt, f);
+        n_far = 0;
+      }
+    } else {
+      sum_lines(y, b->first, b->first + b->count, self, dt, f);
+    }
   }
+  multipoles_to_point(y, far, n_far, dt, f);
 }
 
 typedef struct {
@@ -602,231 +697,73 @@ static void split_into_subtrees(int j, const double *y, int c, int depth, double
     if (cell->child[k] >= 0) split_into_subtrees(j, y, cell->child[k], depth + 1, dt);
 }
 
-static inline void direct_single(int target, double dt, Force *f) {
-  const Particle *p = &particles[target];
-  const int self = place_in_tree[target];
-  double ax = 0, ay = 0, az = 0, jx = 0, jy = 0, jz = 0, pot = 0;
-#pragma omp simd reduction(+ : ax, ay, az, jx, jy, jz, pot)
-  for (int q = 0; q < N; ++q) {
-    if (q == self) continue;
-    double r[3], u[3];
-    for (int k = 0; k < 3; ++k) {
-      r[k] = line_x[3 * q + k] + dt * line_v[3 * q + k] - p->x[k];
-      u[k] = line_v[3 * q + k] - p->v[k];
-    }
-    const PlummerPair pair = plummer_pair(r, u);
-    const double scale = line_m[q] * pair.inv_r3;
-    ax += scale * r[0];
-    ay += scale * r[1];
-    az += scale * r[2];
-    if (with_jerk) {
-      jx += scale * pair.jerk_direction[0];
-      jy += scale * pair.jerk_direction[1];
-      jz += scale * pair.jerk_direction[2];
-    }
-    pot -= line_m[q] * pair.inv_r;
-  }
-  f->acc[0] += ax;
-  f->acc[1] += ay;
-  f->acc[2] += az;
-  f->jerk[0] += jx;
-  f->jerk[1] += jy;
-  f->jerk[2] += jz;
-  f->pot += pot;
-}
-
-static constexpr int DIRECT_BLOCK_SIZE = 64;
-
-// Pack a source block for this worker's target rows; SIMD lanes span sources.
-[[gnu::always_inline]] static inline void direct_block(int n, const int *ids, int begin,
-    bool paired, bool need_jerk, double dt, int first_target, int target_stride, Force *local)
-{
-  const int limit = paired ? n : N;
-  double x[3][DIRECT_BLOCK_SIZE], v[3][DIRECT_BLOCK_SIZE], mass[DIRECT_BLOCK_SIZE];
-  double reaction_a[3][DIRECT_BLOCK_SIZE] = {}, reaction_j[3][DIRECT_BLOCK_SIZE] = {};
-  double reaction_p[DIRECT_BLOCK_SIZE] = {};
-  int count = 0;
-  for (int i = begin; i < limit && i - begin < DIRECT_BLOCK_SIZE; ++i) {
-    if (!paired && active_in_tree[i]) continue;
-    const Particle *p = paired ? &particles[ids[i]] : NULL;
-    for (int k = 0; k < 3; ++k) {
-      x[k][count] = paired ? p->x[k] : line_x[3 * i + k] + dt * line_v[3 * i + k];
-      if (need_jerk) v[k][count] = paired ? p->v[k] : line_v[3 * i + k];
-    }
-    mass[count] = paired ? p->m : line_m[i];
-    ++count;
-  }
-  if (!count) return;
-  // For active sources, evaluate only pairs with an earlier target in ids.
-  const int targets = paired ? begin + count - 1 : n;
-  for (int64_t i = first_target; i < targets; i += target_stride) {
-    const Particle *p = &particles[ids[i]];
-    const int first = paired && i >= begin ? (int)(i - begin) + 1 : 0;
-    double a[3] = {}, jerk[3] = {}, pot = 0;
-#pragma omp simd reduction(+ : a[:3], jerk[:3], pot)
-    for (int j = first; j < count; ++j) {
-      double r[3], u[3];
-      for (int k = 0; k < 3; ++k) {
-        r[k] = x[k][j] - p->x[k];
-        if (need_jerk) u[k] = v[k][j] - p->v[k];
-      }
-      const PlummerPair pair = plummer_pair(r, need_jerk ? u : NULL);
-      const double scale = mass[j] * pair.inv_r3;
-      add_scaled3(a, scale, r);
-      if (need_jerk) add_scaled3(jerk, scale, pair.jerk_direction);
-      pot -= mass[j] * pair.inv_r;
-      if (paired) {
-        const double reaction_scale = p->m * pair.inv_r3;
-        for (int k = 0; k < 3; ++k) {
-          reaction_a[k][j] -= reaction_scale * r[k];
-          if (need_jerk) reaction_j[k][j] -= reaction_scale * pair.jerk_direction[k];
-        }
-        reaction_p[j] -= p->m * pair.inv_r;
-      }
-    }
-    add_scaled3(local[i].acc, 1, a);
-    if (need_jerk) add_scaled3(local[i].jerk, 1, jerk);
-    local[i].pot += pot;
-  }
-  if (!paired) return;
-  for (int j = 0; j < count; ++j) {
-    Force *f = &local[begin + j];
-    for (int k = 0; k < 3; ++k) {
-      f->acc[k] += reaction_a[k][j];
-      if (need_jerk) f->jerk[k] += reaction_j[k][j];
-    }
-    f->pot += reaction_p[j];
-  }
-}
-
-void exact_forces(int n, const int *ids, double t, Force *out) {
-  if (n == 0) return;
-  const double dt = t - t_build;
-  if (n == 1) {
-    *out = (Force){};
-    direct_single(ids[0], dt, out);
-    return;
-  }
-  const size_t workers = omp_get_max_threads();
-  if (workers > SIZE_MAX / sizeof *direct_sums / n) abort();
-  const size_t needed = workers > 1 ? workers * n : 0;
-  if (needed > direct_capacity) {
-    direct_sums = realloc(direct_sums, needed * sizeof *direct_sums);
-    if (!direct_sums) abort();
-    direct_capacity = needed;
-  }
-  if (n < N) {
-    if (!active_in_tree) active_in_tree = calloc(N, sizeof *active_in_tree);
-    if (!active_in_tree) abort();
-    for (int i = 0; i < n; ++i) active_in_tree[place_in_tree[ids[i]]] = true;
-  }
-#pragma omp parallel if (workers > 1)
-  {
-    const int worker = omp_get_thread_num(), team = omp_get_num_threads();
-    Force *local = team == 1 ? out : direct_sums + (size_t)worker * n;
-    memset(local, 0, n * sizeof *local);
-    // A paired target row belongs to the same worker across all source blocks.
-    if (worker < n - 1) {
-      for (int b = 0; b < (n - 1) / DIRECT_BLOCK_SIZE + 1; ++b) {
-        const int begin = b * DIRECT_BLOCK_SIZE;
-        // Literal mode arguments specialize the SIMD loop before entering a block.
-        if (with_jerk)
-          direct_block(n, ids, begin, true, true, dt, worker, team, local);
-        else
-          direct_block(n, ids, begin, true, false, dt, worker, team, local);
-      }
-    }
-    if (n < N) {
-#pragma omp for schedule(static) nowait
-      for (int b = 0; b < (N - 1) / DIRECT_BLOCK_SIZE + 1; ++b) {
-        const int begin = b * DIRECT_BLOCK_SIZE;
-        if (with_jerk)
-          direct_block(n, ids, begin, false, true, dt, 0, 1, local);
-        else
-          direct_block(n, ids, begin, false, false, dt, 0, 1, local);
-      }
-    }
-    if (team > 1) {
-      // Finish both pair passes before reading other workers' sums or clearing flags.
-#pragma omp barrier
-#pragma omp for schedule(static) nowait
-      for (int j = 0; j < n; ++j) {
-        Force f = {};
-        for (int w = 0; w < team; ++w) {
-          const Force *part = &direct_sums[(size_t)w * n + j];
-          add_scaled3(f.acc, 1, part->acc);
-          if (with_jerk) add_scaled3(f.jerk, 1, part->jerk);
-          f.pot += part->pot;
-        }
-        out[j] = f;
-        if (n < N) active_in_tree[place_in_tree[ids[j]]] = false;
-      }
-    } else if (n < N) {
-      for (int j = 0; j < n; ++j) active_in_tree[place_in_tree[ids[j]]] = false;
-    }
-  }
-}
-
-void compute_forces(int n, const int *ids, double t, Force *out) {
+void compute_forces(int n, const int *ids, int64_t tick, Force *out) {
+  const double t = time_of(tick);
   static Force *partial;
   static int partial_capacity;
-  if (params.method == DIRECT) {
-    exact_forces(n, ids, t, out);
-    return;
-  }
+  if (n == 0) return;
   const double dt = t - t_build;
   const int n_threads = omp_get_max_threads();
-  if (params.method == BH && n >= 4 * n_threads) {
-    int n_leaves = 0;
-    for (int j = 0; j < n; ++j) {
-      const int ci = leaf_of[ids[j]];
-      Cell *leaf = &cells[ci];
-      if (!leaf->n_active) bh_leaves[n_leaves++] = ci;
-      // Each leaf owns a disjoint slice large enough for all its active targets.
-      bh_slots[leaf->first + leaf->n_active++] = j;
-      out[j] = (Force){};
-    }
-#pragma omp parallel for schedule(dynamic, 1 + n_leaves / (256 * n_threads))
-    for (int q = 0; q < n_leaves; ++q) {
-      Cell *leaf = &cells[bh_leaves[q]];
-      bh_walk_leaf(leaf, ids, dt, out);
-      leaf->n_active = 0;
-    }
-    if (params.eps > 0)
-      for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
-    return;
-  }
-  const bool use_fmm = params.method == FMM && fabs(dt) <= params.rebuild_interval;
+  const bool use_fmm = params.method == FMM && fabs(dt) <= REBUILD_INTERVAL;
+  if (use_fmm && !fmm_lists_ready) build_fmm_lists();
   n_items = 0;
   for (int j = 0; j < n; ++j) {
     if (use_fmm || n >= 4 * n_threads)
       add_item(j, 0);
-    else
-      split_into_subtrees(j, particles[ids[j]].x, 0, 0, dt);
+    else {
+      double y[3];
+      position_at(ids[j], tick, y);
+      split_into_subtrees(j, y, 0, 0, dt);
+    }
   }
   if (use_fmm) prepare_local_expansions(n, ids, dt);
   partial = reserve(partial, &partial_capacity, n_items, sizeof *partial);
-#pragma omp parallel for schedule(dynamic, 1 + n_items / (256 * n_threads))
+#pragma omp parallel for schedule(dynamic, 1 + n_items / (256 * n_threads)) if (n_items > 48)
   for (int w = 0; w < n_items; ++w) {
     const int i = ids[items[w].j];
     Force f = {};
-    const double *y = particles[i].x, *v = particles[i].v;
-    // Predicted source coordinates may differ from the target by roundoff.
+    double y[3];
+    position_at(i, tick, y);
     const int self = eps2 == 0 ? place_in_tree[i] : -1;
-    if (use_fmm)
-      fmm_sum(y, v, leaf_of[i], self, dt, &f);
+    if (use_fmm && place_in_tree[i] >= 0)
+      fmm_sum(y, leaf_of[i], self, dt, &f);
     else
-      bh_walk(y, v, items[w].c, self, dt, &f);
+      bh_walk(y, items[w].c, self, dt, &f);
     partial[w] = f;
   }
   memset(out, 0, sizeof(Force) * n);
   for (int w = 0; w < n_items; ++w) {
     add_scaled3(out[items[w].j].acc, 1, partial[w].acc);
-    add_scaled3(out[items[w].j].jerk, 1, partial[w].jerk);
+    add_scaled3(out[items[w].j].near_acc, 1, partial[w].near_acc);
     out[items[w].j].pot += partial[w].pot;
+    out[items[w].j].near_pot += partial[w].near_pot;
   }
   if (params.eps > 0)
     for (int j = 0; j < n; ++j) out[j].pot += particles[ids[j]].m / params.eps;
   for (int q = 0; q < used_cells.n; ++q) fmm_cells[used_cells.item[q]].n_users = 0;
   used_cells.n = 0;
+}
+
+void tree_neighbors(const double *y, double reach, double t, int self,
+                    void (*visit)(int j, void *context), void *context) {
+  const double dt = t - t_build;
+  int stack[512], top = 0;
+  stack[top++] = 0;
+  while (top) {
+    const Cell *c = &cells[stack[--top]];
+    const double r = reach + c->radius + c->max_speed * fabs(dt);
+    if (dist2(y, c->center) > r * r) continue;
+    if (!is_leaf(c)) {
+      for (int k = 0; k < 8; ++k)
+        if (c->child[k] >= 0) stack[top++] = c->child[k];
+      continue;
+    }
+    for (int q = c->first; q < c->first + c->count; ++q) {
+      const int j = tree_order[q];
+      if (j == self) continue;
+      double x[3];
+      for (int k = 0; k < 3; ++k) x[k] = line_x[3 * q + k] + line_v[3 * q + k] * dt;
+      if (dist2(y, x) < reach * reach) visit(j, context);
+    }
+  }
 }
