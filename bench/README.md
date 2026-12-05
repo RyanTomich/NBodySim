@@ -5,6 +5,7 @@
 | Fixed-step solver timings | Build with `make build/distribution_bench`, then run `bench/run_distributions.sh [INPUT.txt ...]`. |
 | Compare with REBOUND and ExaFMM-t | Build the optional adapters, then run `python3 bench/compare_external.py INPUT.txt`. See the [external comparison instructions](../gen-scenario/README.md). |
 | Compare runtime and position distributions with REBOUND | See [REBOUND trajectory sweep](#rebound-trajectory-sweep). |
+| Compare stock ExaFMM-t with Plummer-softened NBodySim FMM | See the [ExaFMM-t trajectory sweep](#exafmm-t-trajectory-sweep). |
 | Submit the main evaluation | Build with `make OPENMP=1 build/distribution_bench build/nbody_force`, then run `bash bench/submit_evaluation.sh all`. Use `comparison`, `force`, or `distribution` to select one experiment. |
 | Submit timestep experiments | Run `bash bench/submit_timesteps.sh` with a selection from the examples below. |
 
@@ -72,6 +73,58 @@ all completed input and core-count combinations. Compare the measured `seconds` 
 inspect the individual axes to see where distributions differ. `summary.json`
 includes the grid and build metadata. Use `--data DIR` for a separate run.
 Interrupted sweeps reuse the reference and restart timings on the new host.
+
+## ExaFMM-t trajectory sweep
+
+This job times the upstream ExaFMM-t Laplace FMM (unsoftened gravity) and
+NBodySim FMM with its standard Plummer softening of 0.002. Both advance the
+same saved positions, masses and velocities to time 1. The adapter runs
+fixed-step kick–drift–kick with the stock ExaFMM-t force kernel. Its timer
+includes tree construction and a fresh matrix precomputation per trajectory.
+
+The five 4,096-body inputs, array indices and base dt and eta are listed
+above. Each input runs on 4, 8 and 16 physical cores. At each of four scales
+(2, 1, ½ and ¼ times the base timestep or eta), run ExaFMM-t with expansion
+orders 4 and 6 and a leaf capacity of 400. Run NBodySim FMM at opening angle
+0.5 with both global and per-particle timesteps. Each of the 16 configurations
+gets **one warmup and one timed trajectory** in separate processes.
+
+On x86 Linux, build the two binaries using an ExaFMM-t checkout, FFTW3,
+BLAS/LAPACK and an OpenMP C/C++ toolchain. The tested upstream revision is
+`ed6d0ecc3f72b43d4945bfa2c1f3cdd1b5a5dbaa`. For Apple Silicon, use the
+ExaFMM compiler and library flags in the [external adapter build instructions](../gen-scenario/README.md#compare-with-rebound-and-exafmm-t).
+
+```sh
+make -B CC=gcc CXX=g++ OPENMP=1 build/timestep_bench build/exafmm_force \
+    EXAFMM_DIR=/path/to/exafmm-t EXAFMM_CPPFLAGS=-msse3
+
+# Four-core pilot on Plummer and galaxy merger
+sbatch --array=0,3 --cpus-per-task=4 bench/exafmm.sbatch
+# All five distributions at each core count, 20-minute allocation per job
+bash bench/submit_exafmm.sh
+
+# Local verification on a 256-body catalog input
+python3 bench/exafmm.py run pbbs_plummer/n4096 --threads 4 --smoke
+python3 bench/exafmm.py summary --smoke
+```
+
+Both solvers are scored by marginal endpoint position KS against the same
+Plummer-softened NBodySim Direct trajectory. For ExaFMM-t this includes
+the physical effect of the different force law as well as numerical error.
+The job reuses a published timestep-study Direct endpoint of at least 8,192
+steps with matching input hash, softening, horizon and coordinate frame.
+If none is present, the first worker computes 8,192 steps. A lock shares the
+reference across core counts. Smoke runs use a 1/32 fixed timestep, the
+family's base eta and a minimum of 1,024 Direct steps.
+
+Results are under `results/exafmm-distribution/plummer-0.002/`, with a separate
+`smoke/` subtree. Each input and core count has `samples.csv`, endpoint
+positions, `reference.json` and a measured-only `summary.csv`. For every
+measured ExaFMM-t endpoint score, `matched.csv` gives the fastest measured
+NBodySim configuration from each timestep policy that reaches that score.
+An unmet target has empty NBodySim timing fields. Run
+`python3 bench/exafmm.py summary` to combine these comparisons.
+Completed warmup/measurement pairs can resume on the same host.
 
 ## Engaging evaluation
 

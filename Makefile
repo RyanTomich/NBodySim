@@ -77,6 +77,7 @@ test: export PYTHONDONTWRITEBYTECODE := 1
 test: all build/nbody_force build/timestep_bench
 	python3 tests/test_timesteps.py
 	python3 tests/test_rebound.py
+	python3 tests/test_exafmm.py
 	python3 tests/test_evaluation.py
 	python3 tests/test_gen_scenario.py
 	python3 tests/test_distribution_suite.py
@@ -114,3 +115,5 @@ build/rebound_force: bench/comparison/rebound_force.c bench/comparison/force_io.
 build/exafmm_force: bench/comparison/exafmm_force.cpp bench/comparison/force_io.h Makefile | build
 	$(CXX) $(CPPFLAGS) $(EXAFMM_CPPFLAGS) -O3 -std=c++17 $(OPENMP_FLAGS) -isystem $(EXAFMM_DIR)/include \
 	    $< $(EXAFMM_LIBS) $(OPENMP_LIBS) -o $@
+	@{ $(CXX) --version && printf '%s\n' 'OPENMP=$(OPENMP)' \
+	    'flags=$(CPPFLAGS) $(EXAFMM_CPPFLAGS) -O3 -std=c++17 $(OPENMP_FLAGS) $(EXAFMM_LIBS) $(OPENMP_LIBS)'; } > $@.build.txt

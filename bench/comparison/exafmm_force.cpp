@@ -14,7 +14,18 @@ static double evaluate(ForceBody *bodies, Bodies<real_t>& sources, Bodies<real_t
             targets[i].X[k] = bodies[targets[i].ibody].x[k];
         }
     NodePtrs<real_t> leaves, branches;
-    get_bounds(sources, targets, fmm.x0, fmm.r0);
+    // Upstream Laplace matrices depend on the root radius. Use a unit root
+    // for every kick, then convert its gradient back to physical units.
+    vec3 center;
+    real_t radius;
+    get_bounds(sources, targets, center, radius);
+    if (!std::isfinite(radius) || radius <= 0) force_fail("Invalid ExaFMM root radius");
+    for (size_t i = 0; i < sources.size(); ++i) {
+        sources[i].X = (sources[i].X - center) / radius;
+        targets[i].X = (targets[i].X - center) / radius;
+    }
+    fmm.x0 = 0;
+    fmm.r0 = 1;
     auto nodes = build_tree(sources, targets, leaves, branches, fmm);
     build_list(nodes, fmm);
     fmm.M2L_setup(branches);
@@ -25,10 +36,11 @@ static double evaluate(ForceBody *bodies, Bodies<real_t>& sources, Bodies<real_t
     fmm.downward_pass(nodes, leaves);
 
     // The upstream gradient of the positive Laplace kernel is in units of 1/(4 pi).
+    const double gravity_scale = 4 * acos(-1.0) / radius / radius;
     for (const auto *leaf : leaves)
         for (size_t j = 0; j < leaf->itrgs.size(); ++j)
             for (int k = 0; k < 3; ++k)
-                bodies[leaf->itrgs[j]].acc[k] = 4 * acos(-1.0) * leaf->trg_value[4 * j + k + 1];
+                bodies[leaf->itrgs[j]].acc[k] = gravity_scale * leaf->trg_value[4 * j + k + 1];
     return precompute_seconds;
 }
 
@@ -61,6 +73,8 @@ int main(int argc, char **argv)
     }
     LaplaceFmm fmm(static_cast<int>(order), 400, matrix_file);
     init_rel_coord();
+    // Suppress upstream per-pass timer output during the measured integration.
+    std::cout.setstate(std::ios_base::failbit);
     const double start = omp_get_wtime();
     const double precompute_seconds = evaluate(bodies, sources, targets, fmm, true);
     for (int step = 0; step < steps; ++step) {
