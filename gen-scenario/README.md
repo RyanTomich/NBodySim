@@ -131,9 +131,15 @@ make -B external-force-benchmark \
   EXAFMM_LIBS='-L/opt/homebrew/opt/fftw/lib -lfftw3 -framework Accelerate'
 ```
 
-Each run saves the binaries, sampled timings, acceleration arrays, and a
-summary with the softening length and relative L2 acceleration error
-against NBodySim direct gravity at the same softening.
+Each run writes a fresh `results/external-force-ks-*/` or
+`results/external-trajectory-ks-*/` directory. Each measured repetition saves
+its timing, parameters, output, reference filename, and distribution metrics
+in the method's samples CSV. Each repetition starts a fresh driver process. The summary gives mean and standard deviation of
+runtime and the largest measured value of each metric. Force rows report
+`acceleration_ks_ax`, `acceleration_ks_ay`, `acceleration_ks_az`, and
+`acceleration_ks_max` against NBodySim Direct at the same softening. Each
+particle counts equally in the empirical CDFs. The separate Direct-versus-Direct
+agreement check requires relative L2 acceleration error at most 1e-10.
 Compare runtimes alongside errors. A shared Barnes–Hut theta can yield
 different accuracy across implementations, and ExaFMM's order is independently
 configurable. Start with smaller inputs when including the quadratic direct
@@ -153,7 +159,9 @@ kick evaluation. NBodySim exercises its normal fixed-step integrator and
 tree reuse. The elapsed times cover the complete integration call, including
 initial force setup where applicable, all tree work, and ExaFMM-t's one-time
 matrix precomputation. File I/O for the saved input and final state is
-outside timing. The report compares final position and velocity RMS
-differences to NBodySim direct at the matching softening. Both integration ordering and force
+outside timing. The report records `position_ks_x`, `position_ks_y`,
+`position_ks_z`, and `position_ks_max` at the endpoint, with velocity RMS as a
+secondary diagnostic. The Direct reference uses the same input, timestep,
+step count, and softening. Both integration ordering and force
 approximation can contribute to differences. If particles leave REBOUND's
 default tree box during a longer trajectory, supply `--rebound-box-size`.

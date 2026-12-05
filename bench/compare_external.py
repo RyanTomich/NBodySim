@@ -13,7 +13,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from common import ROOT, read_state, validate_bodies
+from common import ROOT, component_ks, read_state, validate_bodies, write_csv
 
 
 METHODS = (
@@ -42,39 +42,55 @@ def relative_l2(actual, reference):
     return math.sqrt(error / scale)
 
 
-def run_driver(command, folder, environment, log):
-    result = subprocess.run(command, cwd=folder, env=environment, text=True,
+def read_output(output, initial, steps):
+    if steps:
+        state = read_state(output)
+        validate_bodies(state, initial)
+        return state
+    return accelerations(output, len(initial))
+
+
+def sample_metrics(actual, reference, steps, direct):
+    if steps:
+        metrics = component_ks(actual, reference, "position", "xyz", first_column=1)
+        metrics["velocity_rms_vs_nbody_direct"] = math.sqrt(math.fsum(
+            (a[k] - b[k]) ** 2 for a, b in zip(actual, reference) for k in (4, 5, 6)
+        ) / len(actual))
+    else:
+        metrics = component_ks(actual, reference, "acceleration", ("ax", "ay", "az"))
+        if direct:
+            agreement = relative_l2(actual, reference)
+            if agreement > 1e-10:
+                raise ValueError(f"Direct accelerations disagree: relative L2 {agreement:.3g}")
+    return metrics
+
+
+def run_sample(binary, method, eps, args, instance, output, environment, log, box_size):
+    if binary.name == "distribution_bench":
+        solver = "n2" if method == "direct" else method
+        command = [binary, instance, str(args.dt), str(args.steps), "1", "0", "timing",
+                   output, solver, str(eps)]
+        if method == "barnes-hut":
+            command.append(str(args.theta))
+    else:
+        command = [binary, instance, output]
+        if binary.name == "exafmm_force":
+            command.append(str(args.order))
+        else:
+            command.extend([method, str(args.theta), str(eps)])
+        if args.steps:
+            command.extend([str(args.dt), str(args.steps)])
+            if binary.name == "rebound_force":
+                command.append(str(box_size))
+
+    result = subprocess.run(command, cwd=output.parent, env=environment, text=True,
                             stdout=subprocess.PIPE, stderr=log)
     if result.returncode:
-        raise RuntimeError(f"{Path(command[0]).name} failed. See {log.name}")
-    return result.stdout
-
-
-def nbody_trajectory(binaries, instance, output, method, eps, args, folder, environment, log,
-                     samples, warmups):
-    solver = "n2" if method == "direct" else method
-    command = [binaries / "distribution_bench", instance, str(args.dt), str(args.steps),
-               str(samples), str(warmups), "timing", output, solver, str(eps)]
-    if method == "barnes-hut":
-        command.append(str(args.theta))
-    raw = run_driver(command, folder, environment, log)
-    return [float(row["seconds"]) for row in csv.DictReader(raw.splitlines())]
-
-
-def unsoftened_reference(folder, instance, binaries, args, environment, initial):
-    prefix = folder / "nbody-direct-unsoftened-reference"
-    with prefix.with_suffix(".log").open("w") as log:
-        if args.steps:
-            output = prefix.with_suffix(".final.txt")
-            nbody_trajectory(binaries, instance, output, "direct", 0, args, folder,
-                             environment, log, samples=2, warmups=0)
-            state = read_state(output)
-            validate_bodies(state, initial)
-            return state
-        output = prefix.with_suffix(".accelerations.csv")
-        run_driver([binaries / "nbody_force", instance, output, "direct", "0", "0"],
-                   folder, environment, log)
-        return accelerations(output, len(initial))
+        raise RuntimeError(f"{binary.name} failed. See {log.name}")
+    if binary.name == "distribution_bench":
+        row, = csv.DictReader(result.stdout.splitlines())
+        return float(row["seconds"])
+    return float(result.stdout.strip().rsplit("\n", 1)[-1])
 
 
 def compare_case(folder, source, binaries, environment, args):
@@ -90,59 +106,46 @@ def compare_case(folder, source, binaries, environment, args):
     box_size = args.rebound_box_size or 4 * max(abs(x) for body in initial for x in body[1:4])
     for method, implementation, binary in METHODS:
         print(f"{source.parent.name}/{source.name}: {implementation} {method}", flush=True)
+        binary = binaries / ("distribution_bench" if args.steps and implementation == "nbody" else binary)
         prefix = folder / f"{implementation}-{method}"
-        output_path = prefix.with_suffix(".final.txt" if args.steps else ".accelerations.csv")
+        suffix = ".final.txt" if args.steps else ".accelerations.csv"
         eps = 0.0 if method == "fmm" else args.eps
         if method == "fmm" and eps not in references:
-            references[eps] = unsoftened_reference(folder, instance, binaries, args,
-                                                    environment, initial)
-        option = ([str(args.order)] if implementation == "exafmm"
-                  else [method, str(args.theta), str(eps)])
-        steps = [str(args.dt), str(args.steps)]
+            ref = folder / ("nbody-direct-unsoftened-reference" + suffix)
+            with ref.with_suffix(".log").open("w") as log:
+                direct = binaries / ("distribution_bench" if args.steps else "nbody_force")
+                run_sample(direct, "direct", eps, args, instance, ref, environment, log, box_size)
+            references[eps] = (ref.name, read_output(ref, initial, args.steps))
+
+        config = dict(input=str(source), bodies=len(initial), threads=args.threads, method=method,
+                      implementation=implementation, eps=eps, steps=args.steps,
+                      dt=args.dt if args.steps else None,
+                      theta=args.theta if method == "barnes-hut" else None,
+                      order=args.order if implementation == "exafmm" else None)
         samples = []
         with prefix.with_suffix(".log").open("w") as log:
-            if args.steps and implementation == "nbody":
-                samples = nbody_trajectory(binaries, instance, output_path, method, eps, args, folder,
-                                           environment, log, args.samples, args.warmups)
-            else:
-                command = [binaries / binary, instance, output_path, *option]
-                if args.steps:
-                    command.extend(steps)
-                    if implementation == "rebound":
-                        command.append(str(box_size))
-                for sample in range(-args.warmups, args.samples):
-                    raw = run_driver(command, folder, environment, log)
-                    seconds = float(raw.strip().rsplit("\n", 1)[-1])
-                    if not math.isfinite(seconds) or seconds <= 0:
-                        raise ValueError(f"Invalid timing from {implementation} {method}")
-                    if sample >= 0:
-                        samples.append(seconds)
-
-        if len(samples) != args.samples or any(not math.isfinite(t) or t <= 0 for t in samples):
-            raise ValueError(f"Invalid timing samples from {implementation} {method}")
-        with prefix.with_suffix(".samples.csv").open("w", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(("sample", "seconds"))
-            writer.writerows(enumerate(samples, 1))
-        if args.steps:
-            actual = read_state(output_path)
-            validate_bodies(actual, initial)
-            reference = references.setdefault(eps, actual)
-            errors = tuple(math.sqrt(math.fsum(
-                (a[k] - r[k]) ** 2 for a, r in zip(actual, reference) for k in axes
-            ) / len(initial)) for axes in (range(1, 4), range(4, 7)))
-        else:
-            actual = accelerations(output_path, len(initial))
-            reference = references.setdefault(eps, actual)
-            error = relative_l2(actual, reference)
-            if method == "direct" and error > 1e-10:
-                raise ValueError(f"Direct accelerations disagree for {source}: relative L2 {error:.3g}")
-            errors = (error,)
-        mean = statistics.mean(samples)
+            for rep in range(1 - args.warmups, args.samples + 1):
+                # Keep the last measured output at its historical filename.
+                tag = f".sample-{rep}" if 0 < rep < args.samples else ""
+                output = prefix.with_suffix(tag + suffix)
+                seconds = run_sample(binary, method, eps, args, instance, output, environment, log, box_size)
+                if not math.isfinite(seconds) or seconds <= 0:
+                    raise ValueError(f"Invalid timing from {implementation} {method}")
+                if rep <= 0:
+                    continue
+                actual = read_output(output, initial, args.steps)
+                ref_name, reference = references.setdefault(eps, (output.name, actual))
+                metrics = sample_metrics(actual, reference, args.steps, method == "direct")
+                samples.append(dict(**config, sample=rep, seconds=seconds, output=output.name,
+                                    reference=ref_name, **metrics))
+        write_csv(prefix.with_suffix(".samples.csv"), list(samples[0]), samples)
+        times = [r["seconds"] for r in samples]
+        mean = statistics.mean(times)
         if implementation == "nbody":
             by_method[method] = mean
-        yield (str(source), len(initial), args.threads, method, implementation, eps,
-               mean, statistics.stdev(samples), by_method[method] / mean, *errors)
+        yield dict(**config, mean_seconds=mean, stddev_seconds=statistics.stdev(times),
+                   speedup_vs_nbody_same_method=by_method[method] / mean,
+                   **{key: max(r[key] for r in samples) for key in metrics})
 
 
 def revision(path):
@@ -201,7 +204,7 @@ def main():
 
     root = ROOT / "results"
     root.mkdir(exist_ok=True)
-    output = Path(mkdtemp(prefix="external-trajectory-" if args.steps else "external-force-", dir=root))
+    output = Path(mkdtemp(prefix="external-trajectory-ks-" if args.steps else "external-force-ks-", dir=root))
     binaries = output / "bin"
     binaries.mkdir()
     for path in [*files, library]:
@@ -219,6 +222,7 @@ def main():
         "theta": args.theta, "exafmm_order": args.order, "exafmm_leaf_size": 400,
         "physics": "Newtonian gravity with optional Plummer softening, G=1",
         "direct_barnes_hut_eps": args.eps, "fmm_eps": 0,
+        "metric": "unweighted marginal KS; summaries take the maximum over measured repetitions",
         "error_reference": "NBodySim direct with matching softening",
         "steps": args.steps, "dt": args.dt if args.steps else None,
         "rebound_box_size": args.rebound_box_size,
@@ -230,14 +234,13 @@ def main():
     print(f"Results: {output}", flush=True)
     try:
         with (output / "summary.csv").open("w", newline="") as stream:
-            writer = csv.writer(stream)
-            error_fields = (("position_rms_vs_nbody_direct", "velocity_rms_vs_nbody_direct")
-                            if args.steps else ("relative_l2_vs_nbody_direct",))
-            writer.writerow(("input", "bodies", "threads", "method", "implementation", "eps",
-                             "mean_seconds", "stddev_seconds", "speedup_vs_nbody_same_method",
-                             *error_fields))
+            writer = None
             for i, source in enumerate(inputs, 1):
-                writer.writerows(compare_case(output / f"{i:03d}", source, binaries, environment, args))
+                for row in compare_case(output / f"{i:03d}", source, binaries, environment, args):
+                    if writer is None:
+                        writer = csv.DictWriter(stream, fieldnames=list(row))
+                        writer.writeheader()
+                    writer.writerow(row)
     except (OSError, RuntimeError, ValueError) as error:
         status.write_text("failed\n")
         parser.exit(1, f"{error}\n")

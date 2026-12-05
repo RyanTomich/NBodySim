@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import evaluate as ev
-from common import ROOT, ks_distance, read_state, validate_bodies, write_csv
+from common import ROOT, component_ks, read_state, validate_bodies, write_csv
 
 CATALOG = ROOT / "gen-scenario/inputs"
 PILOT = ("pbbs_plummer/n4096", "pbbs_cube/n4096")
@@ -86,16 +86,14 @@ def endpoint_errors(actual, reference, radius, core):
     errors = [math.dist(a[:3], b[:3]) / radius for a, b in zip(actual, reference)]
     rms = math.sqrt(statistics.mean(x * x for x in errors))
     core_rms = math.sqrt(statistics.mean(errors[i]**2 for i in core))
-    position_ks = {f"position_ks_{axis}": ks_distance(actual, reference, column)
-                   for column, axis in enumerate("xyz")}
     return dict(error=rms, p99=ev.percentile(sorted(errors), 0.99), core_rms=core_rms,
-                **position_ks, position_ks_max=max(position_ks.values()))
+                **component_ks(actual, reference, "position", "xyz"))
 
 
-def trajectory(source, folder, n, solver, policy, step, theta, *, include_setup=False):
+def trajectory(source, folder, n, solver, policy, step, theta, *, include_setup=False, threads=THREADS):
     # Short relative output path also fits the study's fixed-size output filename.
     args = [DRIVER, source.resolve(), ".", solver, policy, str(step), str(theta or 0)]
-    output = subprocess.check_output(args, cwd=folder, env=ev.thread_env(THREADS), text=True)
+    output = subprocess.check_output(args, cwd=folder, env=ev.thread_env(threads), text=True)
     with (folder / "trajectory.csv").open() as f:
         initial, final = csv.DictReader(f)
     if float(initial["t"]) != 0 or float(final["t"]) != 1:
@@ -120,13 +118,14 @@ def trajectory(source, folder, n, solver, policy, step, theta, *, include_setup=
     return rows, dict(seconds=seconds, **counts)
 
 
-def reference(folder, source, bodies, steps):
+def reference(folder, source, bodies, steps, *, threads=THREADS):
     state = folder / f"ref-{steps}.txt"
     timing = state.with_suffix(".json")
     if not (state.is_file() and timing.is_file()):
         print(f"Direct reference: {steps} steps", flush=True)
         with TemporaryDirectory(dir=folder) as tmp:
-            rows, stats = trajectory(source, Path(tmp), len(bodies), "direct", "fixed", 1 / steps, None)
+            rows, stats = trajectory(source, Path(tmp), len(bodies), "direct", "fixed", 1 / steps, None,
+                                     threads=threads)
             staged = Path(tmp) / "final.txt"
             with staged.open("w") as out:
                 print(len(rows), file=out)

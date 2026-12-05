@@ -85,6 +85,16 @@ def ks_distance(actual, reference, column):
     return maximum / count
 
 
+def component_ks(actual, reference, field, components, first_column=0):
+    """Unweighted marginal KS distances for consecutive columns and their maximum."""
+    if not actual or len(actual) != len(reference):
+        raise ValueError("Distribution comparison requires equal nonzero body counts")
+    distances = {f"{field}_ks_{axis}": ks_distance(actual, reference, column)
+                 for column, axis in enumerate(components, first_column)}
+    distances[f"{field}_ks_max"] = max(distances.values())
+    return distances
+
+
 def distribution_errors(actual, reference):
     """Unweighted marginal CDF distances from two final states, ignoring body order."""
     if not actual or len(actual) != len(reference):

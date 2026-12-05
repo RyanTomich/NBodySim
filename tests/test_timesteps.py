@@ -94,7 +94,8 @@ class TimestepTests(unittest.TestCase):
         design = ts.Design()
         calls = []
 
-        def trajectory(source, folder, n, solver, policy, step, theta):
+        def trajectory(source, folder, n, solver, policy, step, theta, *, threads=ts.THREADS):
+            self.assertEqual(threads, ts.THREADS)
             calls.append((solver, policy, step))
             if step == 1 / 16384:
                 return endpoint, dict(seconds=99, updates=n * 16384)
